@@ -1,4 +1,4 @@
-import { useEffect, useState as useLocalState } from "react";
+import { useState as useLocalState } from "react";
 import {
   Loader2,
   CheckCircle2,
@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { copyImageToClipboard, copyTextToClipboard } from "../lib/tauri";
+import { useToast } from "../lib/toastContext";
 
 export type ImageStatus =
   | "pending"
@@ -110,11 +111,8 @@ function IconBtn({
 }
 
 function Thumbnail({ src, busy }: { src?: string; busy: boolean }) {
-  const [failed, setFailed] = useLocalState(false);
-
-  useEffect(() => {
-    setFailed(false);
-  }, [src]);
+  const [failedSrc, setFailedSrc] = useLocalState<string | null>(null);
+  const failed = !!src && failedSrc === src;
 
   if (busy && !src) {
     return (
@@ -136,15 +134,15 @@ function Thumbnail({ src, busy }: { src?: string; busy: boolean }) {
     <img
       src={src}
       alt=""
-      onError={() => setFailed(true)}
+      onError={() => setFailedSrc(src)}
       className="h-10 w-10 shrink-0 rounded-lg bg-zinc-100 object-cover dark:bg-zinc-800"
     />
   );
 }
 
 function resolvePreviewSrc(image: ImageItem): string | undefined {
-  if (image.watermarkedUrl) return image.watermarkedUrl;
   if (image.previewUrl) return image.previewUrl;
+  if (image.watermarkedUrl) return image.watermarkedUrl;
   if (!image.path) return undefined;
   return image.path.startsWith("http") ? image.path : convertFileSrc(image.path);
 }
@@ -159,6 +157,7 @@ export default function ImageCard({
   processLabel = "处理",
   processIcon,
 }: Props) {
+  const toast = useToast();
   const st = statusConfig[image.status];
   const busy = ["uploading", "watermarking", "decoding"].includes(
     image.status
@@ -177,22 +176,27 @@ export default function ImageCard({
     try {
       await copyTextToClipboard(image.watermarkedUrl);
       setCopiedUrl(true);
+      toast.success("已复制外链");
       setTimeout(() => setCopiedUrl(false), 2000);
     } catch (error) {
       console.error("copy url failed", error);
+      toast.error("复制外链失败");
     }
   }
 
   async function handleCopyImage() {
-    if (!image.watermarkedUrl) return;
+    const imgSrc = image.previewUrl || image.watermarkedUrl;
+    if (!imgSrc) return;
     try {
-      await copyImageToClipboard(image.watermarkedUrl);
+      await copyImageToClipboard(imgSrc);
       setCopiedImg(true);
       setCopyImgFailed(false);
+      toast.success("图片已复制到剪贴板");
       setTimeout(() => setCopiedImg(false), 2000);
     } catch (error) {
       console.error("copy image failed", error);
       setCopyImgFailed(true);
+      toast.error(`复制图片失败: ${error}`);
       setTimeout(() => setCopyImgFailed(false), 2000);
     }
   }
@@ -264,7 +268,7 @@ export default function ImageCard({
         </div>
       </div>
 
-      <div className="flex shrink-0 items-center gap-0.5 opacity-70 transition-opacity group-hover:opacity-100">
+      <div className="flex shrink-0 items-center gap-0.5 opacity-85 transition-opacity group-hover:opacity-100">
         {image.status === "pending" || image.status === "error" ? (
           <button
             onClick={() => onProcess(image.id)}

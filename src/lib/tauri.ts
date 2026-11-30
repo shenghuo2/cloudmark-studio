@@ -18,6 +18,7 @@ export interface WatermarkConfig {
   quality: number | null;
   rename_template_enabled: boolean;
   rename_template: string;
+  auto_delete_source: boolean;
 }
 
 export interface CompressConfig {
@@ -26,6 +27,8 @@ export interface CompressConfig {
 
 export interface DecodeConfig {
   auto_delete: boolean;
+  imm_project: string;
+  notify_topic: string;
 }
 
 export interface AppConfig {
@@ -38,12 +41,16 @@ export interface AppConfig {
 export interface UploadResult {
   object_key: string;
   url: string;
+  preview_url: string;
 }
 
 export interface WatermarkResult {
   source_key: string;
   output_key: string;
   url: string;
+  preview_url: string;
+  source_deleted: boolean;
+  cleanup_error?: string | null;
 }
 
 export interface DecodeSubmitResult {
@@ -63,6 +70,7 @@ export interface OssObjectEntry {
   size: number;
   last_modified: string | null;
   url: string;
+  preview_url: string;
 }
 
 export interface OssPrefixEntry {
@@ -82,6 +90,7 @@ export interface OssObjectRef {
   objectKey: string;
   name: string;
   url: string;
+  previewUrl?: string;
 }
 
 // ── Config API ───────────────────────────────────────────────────────
@@ -92,6 +101,10 @@ export async function getConfig(): Promise<AppConfig> {
 
 export async function saveOssConfig(oss: OssConfig): Promise<void> {
   return invoke("save_oss_config", { oss });
+}
+
+export async function testOssConnection(oss: OssConfig): Promise<string> {
+  return invoke("test_oss_connection", { oss });
 }
 
 export async function saveWatermarkConfig(
@@ -164,9 +177,21 @@ export async function listOssObjects(opts?: {
 
 export async function downloadFromOss(
   objectKey: string,
-  savePath: string
+  savePath: string,
+  saveAs?: string
 ): Promise<string> {
-  return invoke("download_from_oss", { objectKey, savePath });
+  return invoke("download_from_oss", {
+    objectKey,
+    savePath,
+    saveAs: saveAs ?? null,
+  });
+}
+
+export async function copyFileToPath(
+  sourcePath: string,
+  destPath: string
+): Promise<string> {
+  return invoke("copy_file_to_path", { sourcePath, destPath });
 }
 
 export async function deleteFromOss(objectKey: string): Promise<void> {
@@ -178,6 +203,7 @@ export async function deleteFromOss(objectKey: string): Promise<void> {
 export interface RenameResult {
   new_key: string;
   url: string;
+  preview_url: string;
 }
 
 export async function renameOssObject(
@@ -251,6 +277,10 @@ export async function savePastedImageToTemp(
     fileName: opts?.fileName ?? null,
     mimeType: opts?.mimeType ?? null,
   });
+}
+
+export async function cleanupTempFile(path: string): Promise<boolean> {
+  return invoke("cleanup_temp_file", { path });
 }
 
 // ── Temp Dir API ───────────────────────────────────────────────────

@@ -1,17 +1,20 @@
 import { useState, useCallback, useRef, useEffect } from "react";
-import { Stamp, Zap } from "lucide-react";
+import { Stamp, Zap, Trash2, Settings } from "lucide-react";
+import { save } from "@tauri-apps/plugin-dialog";
 import DropZone from "./DropZone";
 import ImageCard from "./ImageCard";
 import type { ImageItem } from "./ImageCard";
 import {
   addWatermark,
   deleteFromOss,
+  downloadFromOss,
   downloadUrlToTemp,
   uploadToOss,
   renameOssObject,
 } from "../lib/tauri";
 import type { OssObjectRef, WatermarkConfig } from "../lib/tauri";
-import { pushHistory } from "./HistoryPage";
+import { pushHistory } from "../lib/history";
+import { useToast } from "../lib/toastContext";
 
 let nextId = 0;
 
@@ -20,6 +23,7 @@ interface Props {
   watermarkConfig: WatermarkConfig | null;
   externalFiles?: string[];
   externalOssObjects?: OssObjectRef[];
+  onOpenSettings?: () => void;
   active?: boolean;
 }
 
@@ -28,22 +32,24 @@ export default function WatermarkPage({
   watermarkConfig,
   externalFiles,
   externalOssObjects,
+  onOpenSettings,
   active = true,
 }: Props) {
+  const toast = useToast();
   const [images, setImages] = useState<ImageItem[]>([]);
-  const [watermarkText, setWatermarkText] = useState(
-    watermarkConfig?.content || "版权所有CloudMark"
-  );
-  const [strength, setStrength] = useState(
-    watermarkConfig?.strength || "low"
-  );
-  const [initialized, setInitialized] = useState(false);
+  const defaultWatermarkText = watermarkConfig?.content || "版权所有CloudMark";
+  const defaultStrength = watermarkConfig?.strength || "low";
+  const [textOverride, setTextOverride] = useState<{ base: string; value: string } | null>(null);
+  const [strengthOverride, setStrengthOverride] = useState<{ base: string; value: string } | null>(null);
 
-  if (!initialized && watermarkConfig) {
-    if (watermarkConfig.content) setWatermarkText(watermarkConfig.content);
-    if (watermarkConfig.strength) setStrength(watermarkConfig.strength);
-    setInitialized(true);
-  }
+  const watermarkText =
+    textOverride && textOverride.base === defaultWatermarkText
+      ? textOverride.value
+      : defaultWatermarkText;
+  const strength =
+    strengthOverride && strengthOverride.base === defaultStrength
+      ? strengthOverride.value
+      : defaultStrength;
 
   const imagesRef = useRef(images);
   imagesRef.current = images;
@@ -63,7 +69,7 @@ export default function WatermarkPage({
           status: "pending",
           objectKey: result.object_key,
           watermarkedUrl: undefined,
-          previewUrl: result.url,
+          previewUrl: result.preview_url || result.url,
           preserveSource: false,
         });
       } catch (e) {
@@ -109,7 +115,7 @@ export default function WatermarkPage({
         path: item.url,
         status: "pending" as const,
         objectKey: item.objectKey,
-        previewUrl: item.url,
+        previewUrl: item.previewUrl || item.url,
         preserveSource: true,
       }));
       setImages((prev) => [...prev, ...newImages]);
@@ -150,7 +156,7 @@ export default function WatermarkPage({
             status: "pending",
             path: tempPath,
             objectKey: result.object_key,
-            previewUrl: result.url,
+            previewUrl: result.preview_url || result.url,
             preserveSource: false,
           });
         } catch (e) {
@@ -160,6 +166,8 @@ export default function WatermarkPage({
     },
     [updateImage]
   );
+
+  const autoDeleteSource = watermarkConfig?.auto_delete_source ?? true;
 
   const handleAddWatermark = useCallback(
     async (id: string) => {
@@ -183,12 +191,15 @@ export default function WatermarkPage({
           sourceName: img.name,
           watermarkText: watermarkText.trim(),
           strength,
+          keepOriginal: img.preserveSource ? true : !autoDeleteSource,
         });
         updateImage(id, {
           status: "done",
-          objectKey: result.source_key,
+          objectKey: result.source_deleted ? undefined : result.source_key,
           watermarkedKey: result.output_key,
           watermarkedUrl: result.url,
+          previewUrl: result.preview_url || result.url,
+          error: result.cleanup_error ?? undefined,
         });
         pushHistory({
           type: "watermark",
@@ -201,7 +212,29 @@ export default function WatermarkPage({
         updateImage(id, { status: "error", error: String(e) });
       }
     },
-    [strength, updateImage, watermarkText]
+    [autoDeleteSource, strength, updateImage, watermarkText]
+  );
+
+  const handleDownload = useCallback(
+    async (id: string) => {
+      const img = imagesRef.current.find((i) => i.id === id);
+      const targetKey = img?.watermarkedKey || img?.objectKey;
+      if (!img || !targetKey) return;
+
+      const defaultName = targetKey.split("/").pop() || img.name || "watermarked.png";
+      try {
+        const chosenPath = await save({
+          defaultPath: defaultName,
+        });
+        if (!chosenPath) return;
+
+        const saved = await downloadFromOss(targetKey, defaultName, chosenPath);
+        toast.success(`已保存到 ${saved}`);
+      } catch (e) {
+        toast.error(`下载失败: ${e}`);
+      }
+    },
+    [toast]
   );
 
   const handleDeleteOss = useCallback(
@@ -212,45 +245,72 @@ export default function WatermarkPage({
         if (img.watermarkedKey) await deleteFromOss(img.watermarkedKey);
         if (img.objectKey && !img.preserveSource) await deleteFromOss(img.objectKey);
         setImages((prev) => prev.filter((item) => item.id !== id));
+        toast.success("已从 OSS 删除");
       } catch (e) {
         updateImage(id, { error: `删除失败: ${e}` });
+        toast.error(`删除失败: ${e}`);
       }
     },
-    [updateImage]
+    [toast, updateImage]
   );
 
   const handleRemove = useCallback((id: string) => {
     setImages((prev) => prev.filter((img) => img.id !== id));
   }, []);
 
+  const handleClearDone = useCallback(() => {
+    setImages((prev) => prev.filter((img) => img.status !== "done"));
+  }, []);
+
+  const handleClearAll = useCallback(() => {
+    setImages((prev) =>
+      prev.filter((img) =>
+        ["uploading", "watermarking", "decoding"].includes(img.status)
+      )
+    );
+  }, []);
+
   const handleRename = useCallback(
     async (id: string, newName: string) => {
       const img = imagesRef.current.find((i) => i.id === id);
-      if (!img?.objectKey) {
+      if (!img) return;
+      const targetKey = img.watermarkedKey || img.objectKey;
+      if (!targetKey) {
         setImages((prev) =>
           prev.map((i) => (i.id === id ? { ...i, name: newName } : i))
         );
         return;
       }
       try {
-        const result = await renameOssObject(img.objectKey, newName);
+        const result = await renameOssObject(targetKey, newName);
         setImages((prev) =>
-          prev.map((i) =>
-            i.id === id
-              ? {
-                  ...i,
-                  name: newName,
-                  objectKey: result.new_key,
-                  path: i.path.startsWith("http") ? result.url : i.path,
-                }
-              : i
-          )
+          prev.map((i) => {
+            if (i.id !== id) return i;
+            if (i.watermarkedKey) {
+              return {
+                ...i,
+                name: newName,
+                watermarkedKey: result.new_key,
+                watermarkedUrl: result.url,
+                previewUrl: result.preview_url || result.url,
+              };
+            }
+            return {
+              ...i,
+              name: newName,
+              objectKey: result.new_key,
+              previewUrl: result.preview_url || result.url,
+              path: i.path.startsWith("http") ? result.url : i.path,
+            };
+          })
         );
+        toast.success("重命名成功");
       } catch (e) {
         updateImage(id, { error: `重命名失败: ${e}` });
+        toast.error(`重命名失败: ${e}`);
       }
     },
-    [updateImage]
+    [toast, updateImage]
   );
 
   async function handleBatchWatermark() {
@@ -266,6 +326,7 @@ export default function WatermarkPage({
   const readyCount = images.filter(
     (i) => (i.status === "pending" || i.status === "error") && i.objectKey
   ).length;
+  const doneCount = images.filter((i) => i.status === "done").length;
 
   return (
     <div className="flex h-full flex-col gap-4">
@@ -276,7 +337,9 @@ export default function WatermarkPage({
           </label>
           <input
             value={watermarkText}
-            onChange={(e) => setWatermarkText(e.target.value)}
+            onChange={(e) =>
+              setTextOverride({ base: defaultWatermarkText, value: e.target.value })
+            }
             placeholder="输入水印文本"
             className="w-full rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-sm text-zinc-900 focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 focus:outline-none dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-100"
           />
@@ -287,7 +350,9 @@ export default function WatermarkPage({
           </label>
           <select
             value={strength}
-            onChange={(e) => setStrength(e.target.value)}
+            onChange={(e) =>
+              setStrengthOverride({ base: defaultStrength, value: e.target.value })
+            }
             className="w-full rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-sm text-zinc-900 focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 focus:outline-none dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-100"
           >
             <option value="low">低</option>
@@ -305,6 +370,23 @@ export default function WatermarkPage({
             全部加水印 ({readyCount})
           </button>
         )}
+        {doneCount > 0 && (
+          <button
+            onClick={handleClearDone}
+            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+          >
+            清空已完成
+          </button>
+        )}
+        {images.length > 0 && (
+          <button
+            onClick={handleClearAll}
+            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-red-500 transition hover:bg-red-50 dark:border-zinc-700 dark:hover:bg-red-900/20"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            清空列表
+          </button>
+        )}
       </div>
 
       <DropZone
@@ -315,9 +397,19 @@ export default function WatermarkPage({
         active={active}
       />
       {!ossConfigured && (
-        <p className="text-center text-xs text-amber-600 dark:text-amber-400">
-          请先在设置中配置 OSS 信息
-        </p>
+        <div className="flex items-center justify-center gap-2 text-xs text-amber-600 dark:text-amber-400">
+          <span>请先在设置中配置 OSS 信息</span>
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="inline-flex items-center gap-1 rounded-md bg-amber-100 px-2 py-0.5 font-medium text-amber-800 transition hover:bg-amber-200 dark:bg-amber-900/40 dark:text-amber-200 dark:hover:bg-amber-900/60"
+            >
+              <Settings className="h-3 w-3" />
+              前往设置
+            </button>
+          )}
+        </div>
       )}
 
       {images.length > 0 && (
@@ -329,6 +421,7 @@ export default function WatermarkPage({
               onProcess={handleAddWatermark}
               onRemove={handleRemove}
               onDeleteOss={handleDeleteOss}
+              onDownload={handleDownload}
               onRename={handleRename}
               processLabel="加水印"
               processIcon={<Stamp className="h-3.5 w-3.5" />}

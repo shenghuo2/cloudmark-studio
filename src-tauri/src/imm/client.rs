@@ -70,9 +70,13 @@ pub struct DecodeWatermarkTaskResult {
 
 impl ImmClient {
     pub fn new(config: OssConfig) -> Self {
+        Self::with_http(config, reqwest::Client::new())
+    }
+
+    pub fn with_http(config: OssConfig, http: reqwest::Client) -> Self {
         Self {
-            config,
-            http: reqwest::Client::new(),
+            config: config.normalized(),
+            http,
         }
     }
 

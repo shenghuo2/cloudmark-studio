@@ -13,6 +13,7 @@ use crate::watermark::encode;
 /// Shared app state managed by Tauri.
 pub struct AppState {
     pub config: Mutex<AppConfig>,
+    pub http: reqwest::Client,
     #[cfg(target_os = "linux")]
     pub clipboard: Mutex<Option<arboard::Clipboard>>,
 }
@@ -114,15 +115,11 @@ fn output_file_name_from_template(template: &str, source_name: &str) -> String {
     }
 }
 
-async fn load_image_bytes(image_source: &str) -> Result<Vec<u8>, String> {
+async fn load_image_bytes(http: &reqwest::Client, image_source: &str) -> Result<Vec<u8>, String> {
     if image_source.starts_with("http://") || image_source.starts_with("https://") {
-        let client = reqwest::Client::builder()
-            .user_agent("CloudMark/0.1")
-            .build()
-            .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
-
-        let resp = client
+        let resp = http
             .get(image_source)
+            .header("User-Agent", "CloudMark/0.1")
             .send()
             .await
             .map_err(|e| format!("下载图片失败: {}", e))?;
@@ -187,7 +184,7 @@ pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
 #[tauri::command]
 pub fn save_oss_config(state: State<'_, AppState>, oss: OssConfig) -> Result<(), String> {
     let mut config = state.config.lock().map_err(|e| e.to_string())?;
-    config.oss = Some(oss);
+    config.oss = Some(oss.normalized());
     config.save().map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -331,7 +328,7 @@ pub async fn copy_image_to_clipboard(
     state: State<'_, AppState>,
     image_source: String,
 ) -> Result<(), String> {
-    let bytes = load_image_bytes(&image_source).await?;
+    let bytes = load_image_bytes(&state.http, &image_source).await?;
     let image = tokio::task::spawn_blocking(move || {
         let decoded = image::load_from_memory(&bytes)
             .map_err(|e| format!("解析图片失败: {}", e))?
@@ -437,6 +434,32 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 pub struct UploadResult {
     pub object_key: String,
     pub url: String,
+    pub preview_url: String,
+}
+
+#[tauri::command]
+pub async fn test_oss_connection(
+    state: State<'_, AppState>,
+    oss: OssConfig,
+) -> Result<String, String> {
+    let normalized = oss.normalized();
+    if normalized.access_key_id.is_empty()
+        || normalized.access_key_secret.is_empty()
+        || normalized.endpoint.is_empty()
+        || normalized.bucket.is_empty()
+        || normalized.region.is_empty()
+    {
+        return Err("请填写完整的 OSS 连接信息后再测试".to_string());
+    }
+
+    let bucket = normalized.bucket.clone();
+    let client = OssClient::with_http(normalized, state.http.clone());
+    client
+        .list_objects(Some(""), Some("/"), None, Some(1))
+        .await
+        .map_err(|e| format!("连接测试失败: {}", e))?;
+
+    Ok(format!("连接成功（Bucket: {}）", bucket))
 }
 
 #[tauri::command]
@@ -450,37 +473,40 @@ pub async fn upload_to_oss(
         cfg.oss
             .clone()
             .ok_or_else(|| "OSS not configured".to_string())?
+            .normalized()
     };
 
     let path = PathBuf::from(&file_path);
-    if !path.exists() {
+    if !path.is_file() {
         return Err(format!("File not found: {}", file_path));
     }
 
     // Generate object key if not provided
     let key = object_key.unwrap_or_else(|| {
         let prefix = config.path_prefix.as_deref().unwrap_or("");
-        let filename = path.file_name().unwrap().to_str().unwrap();
+        let filename = normalized_source_file_name(&file_path);
         let short_id = short_hex_id();
         format!("{}{}-{}", prefix, short_id, filename)
     });
 
-    let client = OssClient::new(config);
+    let client = OssClient::with_http(config, state.http.clone());
     let uploaded_key = client
         .upload_file(&path, &key)
         .await
         .map_err(|e| e.to_string())?;
 
     let url = client.public_url(&uploaded_key);
+    let preview_url = client.presigned_get_url(&uploaded_key, 3600);
     Ok(UploadResult {
         object_key: uploaded_key,
         url,
+        preview_url,
     })
 }
 
 #[tauri::command]
 pub async fn list_oss_objects(
-    state: State<'_ , AppState>,
+    state: State<'_, AppState>,
     prefix: Option<String>,
     continuation_token: Option<String>,
     delimiter: Option<String>,
@@ -506,7 +532,7 @@ pub async fn list_oss_objects(
         format!("{}/", normalized_prefix)
     };
 
-    let client = OssClient::new(oss_config);
+    let client = OssClient::with_http(oss_config, state.http.clone());
     client
         .list_objects(
             Some(normalized_prefix.as_str()),
@@ -525,6 +551,9 @@ pub struct WatermarkResult {
     pub source_key: String,
     pub output_key: String,
     pub url: String,
+    pub preview_url: String,
+    pub source_deleted: bool,
+    pub cleanup_error: Option<String>,
 }
 
 /// Upload a local image to OSS, add blind watermark, and return the result.
@@ -550,7 +579,8 @@ pub async fn add_watermark(
         let oss = cfg
             .oss
             .clone()
-            .ok_or_else(|| "OSS not configured".to_string())?;
+            .ok_or_else(|| "OSS not configured".to_string())?
+            .normalized();
         (oss, cfg.watermark.clone())
     };
 
@@ -565,7 +595,7 @@ pub async fn add_watermark(
         encode::validate_quality(q_val).map_err(|e| e.to_string())?;
     }
 
-    let client = OssClient::new(oss_config.clone());
+    let client = OssClient::with_http(oss_config.clone(), state.http.clone());
     let prefix = oss_config.path_prefix.as_deref().unwrap_or("");
     let short_id = short_hex_id();
 
@@ -574,10 +604,10 @@ pub async fn add_watermark(
         key
     } else if let Some(fp) = &file_path {
         let path = PathBuf::from(fp);
-        if !path.exists() {
+        if !path.is_file() {
             return Err(format!("File not found: {}", fp));
         }
-        let filename = path.file_name().unwrap().to_str().unwrap();
+        let filename = normalized_source_file_name(fp);
         let key = format!("{}__tmp/{}-{}", prefix, short_id, filename);
         client
             .upload_file(&path, &key)
@@ -607,22 +637,31 @@ pub async fn add_watermark(
     let output_key = format!("{}watermarked/{}", prefix, output_filename);
 
     // Add blind watermark
-    let result = client
+    let output = client
         .add_blind_watermark(&source_key, &output_key, &text, &str_val, q)
-        .await;
+        .await
+        .map_err(|e| format!("Watermark failed: {}", e))?;
 
-    // Cleanup temp file only if explicitly requested
-    if keep_original == Some(false) {
-        let _ = client.delete(&source_key).await;
-    }
+    // Cleanup temp original only after watermarking succeeds
+    let (source_deleted, cleanup_error) = if keep_original == Some(false) {
+        match client.delete(&source_key).await {
+            Ok(()) => (true, None),
+            Err(e) => (false, Some(format!("原图自动删除失败: {}", e))),
+        }
+    } else {
+        (false, None)
+    };
 
-    let output = result.map_err(|e| format!("Watermark failed: {}", e))?;
     let url = client.public_url(&output);
+    let preview_url = client.presigned_get_url(&output, 3600);
 
     Ok(WatermarkResult {
         source_key,
         output_key: output,
         url,
+        preview_url,
+        source_deleted,
+        cleanup_error,
     })
 }
 
@@ -632,6 +671,7 @@ pub async fn download_from_oss(
     state: State<'_, AppState>,
     object_key: String,
     save_path: String,
+    save_as: Option<String>,
 ) -> Result<String, String> {
     let oss_config = {
         let cfg = state.config.lock().map_err(|e| e.to_string())?;
@@ -640,13 +680,22 @@ pub async fn download_from_oss(
             .ok_or_else(|| "OSS not configured".to_string())?
     };
 
-    let client = OssClient::new(oss_config);
+    let target = if let Some(dest) = save_as.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(dest);
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err("保存路径不能包含上级目录".to_string());
+        }
+        p
+    } else {
+        resolve_download_target(&save_path)?
+    };
+
+    let client = OssClient::with_http(oss_config, state.http.clone());
     let data = client
         .download(&object_key)
         .await
         .map_err(|e| format!("Download failed: {}", e))?;
 
-    let target = resolve_download_target(&save_path)?;
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -673,7 +722,7 @@ pub async fn delete_from_oss(
             .ok_or_else(|| "OSS not configured".to_string())?
     };
 
-    let client = OssClient::new(oss_config);
+    let client = OssClient::with_http(oss_config, state.http.clone());
     client
         .delete(&object_key)
         .await
@@ -688,6 +737,7 @@ pub async fn delete_from_oss(
 pub struct RenameResult {
     pub new_key: String,
     pub url: String,
+    pub preview_url: String,
 }
 
 #[tauri::command]
@@ -696,6 +746,16 @@ pub async fn rename_oss_object(
     object_key: String,
     new_name: String,
 ) -> Result<RenameResult, String> {
+    let trimmed_name = new_name.trim();
+    if trimmed_name.is_empty()
+        || trimmed_name == "."
+        || trimmed_name == ".."
+        || trimmed_name.contains('/')
+        || trimmed_name.contains('\\')
+    {
+        return Err("文件名不能为空且不能包含路径分隔符".to_string());
+    }
+
     let oss_config = {
         let cfg = state.config.lock().map_err(|e| e.to_string())?;
         cfg.oss
@@ -709,17 +769,17 @@ pub async fn rename_oss_object(
     } else {
         ""
     };
-    let new_key = format!("{}{}", prefix, new_name);
+    let new_key = format!("{}{}", prefix, trimmed_name);
 
+    let client = OssClient::with_http(oss_config, state.http.clone());
     if new_key == object_key {
-        let client = OssClient::new(oss_config);
         return Ok(RenameResult {
             url: client.public_url(&new_key),
+            preview_url: client.presigned_get_url(&new_key, 3600),
             new_key,
         });
     }
 
-    let client = OssClient::new(oss_config);
     client
         .copy_object(&object_key, &new_key)
         .await
@@ -730,7 +790,12 @@ pub async fn rename_oss_object(
         .map_err(|e| format!("删除旧文件失败: {}", e))?;
 
     let url = client.public_url(&new_key);
-    Ok(RenameResult { new_key, url })
+    let preview_url = client.presigned_get_url(&new_key, 3600);
+    Ok(RenameResult {
+        new_key,
+        url,
+        preview_url,
+    })
 }
 
 // ── Decode watermark commands ────────────────────────────────────────
@@ -757,17 +822,31 @@ pub async fn decode_watermark(
     strength: Option<String>,
     notify_topic: Option<String>,
 ) -> Result<DecodeSubmitResult, String> {
-    let oss_config = {
+    let (oss_config, default_topic) = {
         let cfg = state.config.lock().map_err(|e| e.to_string())?;
-        cfg.oss
+        let oss = cfg
+            .oss
             .clone()
-            .ok_or_else(|| "OSS not configured".to_string())?
+            .ok_or_else(|| "OSS not configured".to_string())?;
+        (oss, cfg.decode.notify_topic.clone())
     };
 
     let s = strength.unwrap_or_else(|| "low".to_string());
-    let topic = notify_topic.unwrap_or_else(|| "cloudmark-decode".to_string());
+    let topic = notify_topic
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let t = default_topic.trim();
+            if t.is_empty() {
+                "cloudmark-decode".to_string()
+            } else {
+                t.to_string()
+            }
+        });
 
-    let client = OssClient::new(oss_config);
+    let client = OssClient::with_http(oss_config, state.http.clone());
     let result = client
         .decode_blind_watermark(&object_key, &s, &topic)
         .await
@@ -786,15 +865,29 @@ pub async fn get_decode_result(
     task_id: String,
     imm_project: Option<String>,
 ) -> Result<DecodeResult, String> {
-    let oss_config = {
+    let (oss_config, default_project) = {
         let cfg = state.config.lock().map_err(|e| e.to_string())?;
-        cfg.oss
+        let oss = cfg
+            .oss
             .clone()
-            .ok_or_else(|| "OSS not configured".to_string())?
+            .ok_or_else(|| "OSS not configured".to_string())?;
+        (oss, cfg.decode.imm_project.clone())
     };
 
-    let project = imm_project.unwrap_or_else(|| "watermark-add".to_string());
-    let imm = ImmClient::new(oss_config);
+    let project = imm_project
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let p = default_project.trim();
+            if p.is_empty() {
+                "watermark-add".to_string()
+            } else {
+                p.to_string()
+            }
+        });
+    let imm = ImmClient::with_http(oss_config, state.http.clone());
 
     let result = imm
         .get_decode_watermark_result(&project, &task_id)
@@ -811,14 +904,17 @@ pub async fn get_decode_result(
 // ── URL download command ─────────────────────────────────────────────
 
 #[tauri::command]
-pub async fn download_url_to_temp(url: String) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
-
-    let resp = client
+pub async fn download_url_to_temp(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<String, String> {
+    let resp = state
+        .http
         .get(&url)
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
         .header("Accept", "image/*,*/*;q=0.8")
         .send()
         .await
@@ -843,10 +939,10 @@ pub async fn download_url_to_temp(url: String) -> Result<String, String> {
         ));
     }
 
-    // Extract filename from URL
+    // Extract and sanitize filename from URL
     let url_path = url.split('?').next().unwrap_or(&url);
-    let filename = url_path.split('/').last().unwrap_or("image.png");
-    let filename = if filename.is_empty() { "image.png" } else { filename };
+    let raw_filename = url_path.split('/').last().unwrap_or("image.png");
+    let filename = normalized_source_file_name(raw_filename);
 
     let temp_dir = std::env::temp_dir().join("cloudmark-downloads");
     std::fs::create_dir_all(&temp_dir).map_err(|e| format!("创建临时目录失败: {}", e))?;
@@ -860,6 +956,36 @@ pub async fn download_url_to_temp(url: String) -> Result<String, String> {
     tokio::fs::write(&dest, &bytes)
         .await
         .map_err(|e| format!("写入临时文件失败: {}", e))?;
+
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn copy_file_to_path(source_path: String, dest_path: String) -> Result<String, String> {
+    let src = PathBuf::from(source_path.trim());
+    if !src.is_file() {
+        return Err("源文件不存在".to_string());
+    }
+
+    let trimmed_dest = dest_path.trim();
+    if trimmed_dest.is_empty() {
+        return Err("目标路径不能为空".to_string());
+    }
+
+    let dest = PathBuf::from(trimmed_dest);
+    if dest.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("保存路径不能包含上级目录".to_string());
+    }
+
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("创建保存目录失败: {}", e))?;
+    }
+
+    tokio::fs::copy(&src, &dest)
+        .await
+        .map_err(|e| format!("保存文件失败: {}", e))?;
 
     Ok(dest.to_string_lossy().to_string())
 }
@@ -931,6 +1057,51 @@ pub async fn save_pasted_image_to_temp(
         .map_err(|e| format!("写入临时文件失败: {}", e))?;
 
     Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn cleanup_temp_file(path: String) -> Result<bool, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(false);
+    }
+
+    let target = trimmed.to_string();
+    tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        let canonical_target = match std::fs::canonicalize(&target) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("检查临时文件路径失败: {}", e)),
+        };
+
+        if !canonical_target.is_file() {
+            return Ok(false);
+        }
+
+        let temp_base = std::env::temp_dir();
+        let allowed_roots = [
+            temp_base.join("cloudmark-paste"),
+            temp_base.join("cloudmark-downloads"),
+        ];
+
+        let is_allowed_temp = allowed_roots.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .map(|canonical_root| canonical_target.starts_with(&canonical_root))
+                .unwrap_or(false)
+        });
+
+        if !is_allowed_temp {
+            return Ok(false);
+        }
+
+        match std::fs::remove_file(&canonical_target) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("删除临时文件失败: {}", e)),
+        }
+    })
+    .await
+    .map_err(|e| format!("清理临时文件任务失败: {}", e))?
 }
 
 // ── Image compression commands ───────────────────────────────────────

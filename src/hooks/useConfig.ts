@@ -8,6 +8,21 @@ import {
   saveDecodeConfig,
 } from "../lib/tauri";
 
+const DEFAULT_WATERMARK: WatermarkConfig = {
+  content: "",
+  strength: "low",
+  quality: 90,
+  rename_template_enabled: false,
+  rename_template: "{date}-{name}-watermarked-{n}",
+  auto_delete_source: true,
+};
+
+const DEFAULT_DECODE: DecodeConfig = {
+  auto_delete: true,
+  imm_project: "watermark-add",
+  notify_topic: "cloudmark-decode",
+};
+
 export function useConfig() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [loading, setLoading] = useState(true);
@@ -24,9 +39,9 @@ export function useConfig() {
       console.warn("Failed to load config (browser mode?):", e);
       setConfig({
         oss: null,
-        watermark: { content: "", strength: "low", quality: 90, rename_template_enabled: false, rename_template: "{date}-{name}-watermarked-{n}" },
+        watermark: DEFAULT_WATERMARK,
         compress: { auto_save: false },
-        decode: { auto_delete: true },
+        decode: DEFAULT_DECODE,
       });
       setError(null);
     } finally {
@@ -42,7 +57,7 @@ export function useConfig() {
     async (oss: OssConfig) => {
       await saveOssConfig(oss);
       setConfig((prev) =>
-        prev ? { ...prev, oss } : { oss, watermark: { content: "", strength: "low", quality: 90, rename_template_enabled: false, rename_template: "{date}-{name}-watermarked-{n}" }, compress: { auto_save: false }, decode: { auto_delete: true } }
+        prev ? { ...prev, oss } : { oss, watermark: DEFAULT_WATERMARK, compress: { auto_save: false }, decode: DEFAULT_DECODE }
       );
     },
     []
@@ -52,7 +67,7 @@ export function useConfig() {
     async (watermark: WatermarkConfig) => {
       await saveWatermarkConfig(watermark);
       setConfig((prev) =>
-        prev ? { ...prev, watermark } : { oss: null, watermark, compress: { auto_save: false }, decode: { auto_delete: true } }
+        prev ? { ...prev, watermark } : { oss: null, watermark, compress: { auto_save: false }, decode: DEFAULT_DECODE }
       );
     },
     []
@@ -62,7 +77,7 @@ export function useConfig() {
     async (compress: CompressConfig) => {
       await saveCompressConfig(compress);
       setConfig((prev) =>
-        prev ? { ...prev, compress } : { oss: null, watermark: { content: "", strength: "low", quality: 90, rename_template_enabled: false, rename_template: "{date}-{name}-watermarked-{n}" }, compress, decode: { auto_delete: true } }
+        prev ? { ...prev, compress } : { oss: null, watermark: DEFAULT_WATERMARK, compress, decode: DEFAULT_DECODE }
       );
     },
     []
@@ -72,7 +87,7 @@ export function useConfig() {
     async (decode: DecodeConfig) => {
       await saveDecodeConfig(decode);
       setConfig((prev) =>
-        prev ? { ...prev, decode } : { oss: null, watermark: { content: "", strength: "low", quality: 90, rename_template_enabled: false, rename_template: "{date}-{name}-watermarked-{n}" }, compress: { auto_save: false }, decode }
+        prev ? { ...prev, decode } : { oss: null, watermark: DEFAULT_WATERMARK, compress: { auto_save: false }, decode }
       );
     },
     []

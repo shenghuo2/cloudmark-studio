@@ -1,6 +1,6 @@
 [package]
 name = "cloudmark-studio"
-version = "0.1.3"
+version = "0.1.4"
 description = "Image processing toolkit with OSS upload and blind watermark"
 authors = ["you"]
 license = "MIT"

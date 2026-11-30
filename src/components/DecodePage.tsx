@@ -1,5 +1,5 @@
 import { useState, useCallback, useRef, useEffect } from "react";
-import { ScanSearch, Loader2, ImageOff } from "lucide-react";
+import { ScanSearch, Loader2, ImageOff, Copy, Check, Zap, Trash2, Settings } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import DropZone from "./DropZone";
 import {
@@ -8,9 +8,12 @@ import {
   getDecodeResult,
   downloadUrlToTemp,
   deleteFromOss,
+  cleanupTempFile,
+  copyTextToClipboard,
 } from "../lib/tauri";
 import type { OssObjectRef } from "../lib/tauri";
-import { pushHistory } from "./HistoryPage";
+import { pushHistory } from "../lib/history";
+import { useToast } from "../lib/toastContext";
 
 interface DecodeItem {
   id: string;
@@ -23,6 +26,9 @@ interface DecodeItem {
   progress?: number;
   previewUrl?: string;
   preserveSource?: boolean;
+  ossCleaned?: boolean;
+  cleanupWarning?: string;
+  removing?: boolean;
 }
 
 let nextId = 0;
@@ -32,6 +38,7 @@ interface Props {
   active?: boolean;
   autoDelete?: boolean;
   externalOssObjects?: OssObjectRef[];
+  onOpenSettings?: () => void;
 }
 
 function DecodeThumbnail({
@@ -43,16 +50,13 @@ function DecodeThumbnail({
   previewUrl?: string;
   busy: boolean;
 }) {
-  const [failed, setFailed] = useState(false);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const src = previewUrl
     ? previewUrl
     : path.startsWith("http")
       ? path
       : convertFileSrc(path);
-
-  useEffect(() => {
-    setFailed(false);
-  }, [src]);
+  const failed = failedSrc === src;
 
   if (busy && !path) {
     return (
@@ -74,7 +78,7 @@ function DecodeThumbnail({
     <img
       src={src}
       alt=""
-      onError={() => setFailed(true)}
+      onError={() => setFailedSrc(src)}
       className="h-10 w-10 shrink-0 rounded-lg bg-purple-50 object-cover dark:bg-purple-900/20"
     />
   );
@@ -85,9 +89,12 @@ export default function DecodePage({
   active = true,
   autoDelete = true,
   externalOssObjects,
+  onOpenSettings,
 }: Props) {
+  const toast = useToast();
   const [items, setItems] = useState<DecodeItem[]>([]);
   const [strength, setStrength] = useState("low");
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const itemsRef = useRef(items);
   itemsRef.current = items;
@@ -106,7 +113,7 @@ export default function DecodePage({
         updateItem(id, {
           status: "pending",
           objectKey: upload.object_key,
-          previewUrl: upload.url,
+          previewUrl: upload.preview_url || upload.url,
           preserveSource: false,
         });
       } catch (e) {
@@ -130,7 +137,7 @@ export default function DecodePage({
         path: item.url,
         status: "pending" as const,
         objectKey: item.objectKey,
-        previewUrl: item.url,
+        previewUrl: item.previewUrl || item.url,
         preserveSource: true,
       }));
       setItems((prev) => [...prev, ...newItems]);
@@ -170,7 +177,7 @@ export default function DecodePage({
             status: "pending",
             path: tempPath,
             objectKey: upload.object_key,
-            previewUrl: upload.url,
+            previewUrl: upload.preview_url || upload.url,
             preserveSource: false,
           });
         } catch (e) {
@@ -192,19 +199,23 @@ export default function DecodePage({
         return;
       }
 
-      updateItem(id, { status: "decoding", error: undefined });
+      updateItem(id, { status: "decoding", error: undefined, progress: 5 });
       try {
         const submit = await decodeWatermark(objectKey, strength);
-        const maxPolls = 30;
+        const maxPolls = 40;
         for (let i = 0; i < maxPolls; i++) {
-          await new Promise((r) => setTimeout(r, 2000));
-          updateItem(id, { progress: Math.round(((i + 1) / maxPolls) * 100) });
+          await new Promise((r) => setTimeout(r, i === 0 ? 1200 : 1500));
+          updateItem(id, {
+            progress: Math.min(95, Math.round(10 + ((i + 1) / maxPolls) * 85)),
+          });
           const result = await getDecodeResult(submit.task_id);
           if (result.status === "Succeeded") {
             const content = result.content ?? "(无水印内容)";
             updateItem(id, {
               status: "done",
               result: content,
+              progress: 100,
+              cleanupWarning: undefined,
             });
             pushHistory({
               type: "decode",
@@ -216,32 +227,94 @@ export default function DecodePage({
             if (autoDelete && objectKey && !item.preserveSource) {
               try {
                 await deleteFromOss(objectKey);
-              } catch {
-                // ignore cleanup failures for temp uploads
+                updateItem(id, {
+                  objectKey: undefined,
+                  ossCleaned: true,
+                  cleanupWarning: undefined,
+                });
+              } catch (cleanupErr) {
+                const msg = `OSS 临时文件清理失败: ${cleanupErr}`;
+                updateItem(id, {
+                  cleanupWarning: msg,
+                });
+                toast.error(msg);
               }
-              updateItem(id, { objectKey: undefined });
+            }
+            if (!item.preserveSource && item.path) {
+              void cleanupTempFile(item.path).catch(() => {});
             }
             return;
           }
           if (result.status === "Failed") {
             updateItem(id, {
               status: "error",
+              progress: undefined,
               error: result.message ?? "解码失败",
             });
             return;
           }
         }
-        updateItem(id, { status: "error", error: "解码超时（60s）" });
+        updateItem(id, { status: "error", progress: undefined, error: "解码超时（60s）" });
       } catch (e) {
-        updateItem(id, { status: "error", error: String(e) });
+        updateItem(id, { status: "error", progress: undefined, error: String(e) });
       }
     },
-    [autoDelete, strength, updateItem]
+    [autoDelete, strength, toast, updateItem]
   );
 
-  const handleRemove = useCallback((id: string) => {
-    setItems((prev) => prev.filter((item) => item.id !== id));
+  const handleBatchDecode = useCallback(async () => {
+    const ready = itemsRef.current.filter(
+      (item) => (item.status === "pending" || item.status === "error") && item.objectKey
+    );
+    for (const item of ready) {
+      await handleDecode(item.id);
+    }
+  }, [handleDecode]);
+
+  const handleClearDone = useCallback(() => {
+    setItems((prev) => prev.filter((item) => item.status !== "done"));
   }, []);
+
+  const handleCopyDecoded = useCallback(
+    async (id: string, text: string) => {
+      try {
+        await copyTextToClipboard(text);
+        setCopiedId(id);
+        toast.success("已复制解码水印文本");
+        setTimeout(() => setCopiedId(null), 2000);
+      } catch (e) {
+        toast.error(`复制失败: ${e}`);
+      }
+    },
+    [toast]
+  );
+
+  const handleRemove = useCallback(
+    async (id: string) => {
+      const item = itemsRef.current.find((i) => i.id === id);
+      if (!item || item.removing) return;
+
+      if (item.objectKey && !item.preserveSource) {
+        updateItem(id, { removing: true, cleanupWarning: undefined });
+        try {
+          await deleteFromOss(item.objectKey);
+        } catch (cleanupErr) {
+          updateItem(id, {
+            removing: false,
+            cleanupWarning: `删除 OSS 临时文件失败: ${cleanupErr}`,
+          });
+          return;
+        }
+      }
+
+      if (!item.preserveSource && item.path) {
+        void cleanupTempFile(item.path).catch(() => {});
+      }
+
+      setItems((prev) => prev.filter((entry) => entry.id !== id));
+    },
+    [updateItem]
+  );
 
   const statusColors: Record<string, string> = {
     pending: "text-zinc-500 bg-zinc-100 dark:bg-zinc-800",
@@ -259,9 +332,14 @@ export default function DecodePage({
     error: "失败",
   };
 
+  const readyCount = items.filter(
+    (item) => (item.status === "pending" || item.status === "error") && item.objectKey
+  ).length;
+  const doneCount = items.filter((item) => item.status === "done").length;
+
   return (
     <div className="flex h-full flex-col gap-4">
-      <div className="flex items-end gap-3 rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-700/60 dark:bg-zinc-900">
+      <div className="flex flex-wrap items-end gap-3 rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-700/60 dark:bg-zinc-900">
         <div className="w-32">
           <label className="mb-1 block text-xs font-medium text-zinc-500 dark:text-zinc-400">
             解码强度
@@ -276,9 +354,28 @@ export default function DecodePage({
             <option value="high">高</option>
           </select>
         </div>
-        <p className="pb-1 text-xs text-zinc-400">
+        <p className="flex-1 pb-1 text-xs text-zinc-400">
           强度需要与加水印时的强度一致
         </p>
+        {readyCount > 0 && (
+          <button
+            onClick={() => void handleBatchDecode()}
+            disabled={!ossConfigured}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-purple-600 px-4 py-1.5 text-sm font-medium text-white shadow-sm transition hover:bg-purple-700 disabled:opacity-40"
+          >
+            <Zap className="h-4 w-4" />
+            全部解析 ({readyCount})
+          </button>
+        )}
+        {doneCount > 0 && (
+          <button
+            onClick={handleClearDone}
+            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            清空已完成
+          </button>
+        )}
       </div>
 
       <DropZone
@@ -289,9 +386,19 @@ export default function DecodePage({
         active={active}
       />
       {!ossConfigured && (
-        <p className="text-center text-xs text-amber-600 dark:text-amber-400">
-          请先在设置中配置 OSS 信息
-        </p>
+        <div className="flex items-center justify-center gap-2 text-xs text-amber-600 dark:text-amber-400">
+          <span>请先在设置中配置 OSS 信息</span>
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="inline-flex items-center gap-1 rounded-md bg-amber-100 px-2 py-0.5 font-medium text-amber-800 transition hover:bg-amber-200 dark:bg-amber-900/40 dark:text-amber-200 dark:hover:bg-amber-900/60"
+            >
+              <Settings className="h-3 w-3" />
+              前往设置
+            </button>
+          )}
+        </div>
       )}
 
       {items.length > 0 && (
@@ -324,6 +431,31 @@ export default function DecodePage({
                     {item.result && (
                       <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400">
                         {item.result}
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyDecoded(item.id, item.result!)}
+                          title="复制水印文本"
+                          className="ml-0.5 rounded p-0.5 text-emerald-600 transition hover:bg-emerald-100 dark:text-emerald-300 dark:hover:bg-emerald-800/50"
+                        >
+                          {copiedId === item.id ? (
+                            <Check className="h-3 w-3" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                        </button>
+                      </span>
+                    )}
+                    {item.ossCleaned && (
+                      <span className="inline-flex items-center rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
+                        已清理 OSS
+                      </span>
+                    )}
+                    {item.cleanupWarning && (
+                      <span
+                        title={item.cleanupWarning}
+                        className="max-w-[260px] truncate text-[11px] text-amber-600 dark:text-amber-400"
+                      >
+                        {item.cleanupWarning}
                       </span>
                     )}
                   </div>
@@ -341,7 +473,7 @@ export default function DecodePage({
                   {(item.status === "pending" || item.status === "error") && (
                     <button
                       onClick={() => handleDecode(item.id)}
-                      disabled={busy}
+                      disabled={busy || item.removing}
                       className="inline-flex items-center gap-1 rounded-lg bg-purple-600 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-purple-700 disabled:opacity-40"
                     >
                       <ScanSearch className="h-3.5 w-3.5" />
@@ -349,12 +481,16 @@ export default function DecodePage({
                     </button>
                   )}
                   <button
-                    onClick={() => handleRemove(item.id)}
-                    disabled={busy}
+                    onClick={() => void handleRemove(item.id)}
+                    disabled={busy || item.removing}
                     className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-red-50 hover:text-red-500 disabled:opacity-30 dark:hover:bg-red-900/20"
-                    title="移除"
+                    title={item.objectKey && !item.preserveSource ? "移除并删除 OSS 临时文件" : "移除"}
                   >
-                    <span className="text-xs">✕</span>
+                    {item.removing ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <span className="text-xs">✕</span>
+                    )}
                   </button>
                 </div>
               </div>

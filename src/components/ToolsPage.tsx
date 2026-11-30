@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect } from "react";
+import { useState, useCallback, useRef } from "react";
 import {
   Loader2,
   Download,
@@ -8,11 +8,21 @@ import {
   Copy,
   Check,
   ImageOff,
+  RefreshCw,
 } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { save } from "@tauri-apps/plugin-dialog";
 import DropZone from "./DropZone";
-import { copyImageToClipboard, getImageInfo, compressImage, getTempDir, downloadUrlToTemp } from "../lib/tauri";
+import {
+  copyFileToPath,
+  copyImageToClipboard,
+  getImageInfo,
+  compressImage,
+  getTempDir,
+  downloadUrlToTemp,
+} from "../lib/tauri";
 import type { ImageInfo, CompressResult } from "../lib/tauri";
+import { useToast } from "../lib/toastContext";
 
 type OutputFormat = "original" | "jpeg" | "png" | "webp";
 
@@ -55,12 +65,9 @@ const FORMAT_OPTIONS: { value: OutputFormat; label: string }[] = [
 ];
 
 function CompressThumbnail({ path, busy }: { path: string; busy: boolean }) {
-  const [failed, setFailed] = useState(false);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const src = path.startsWith("http") ? path : convertFileSrc(path);
-
-  useEffect(() => {
-    setFailed(false);
-  }, [src]);
+  const failed = failedSrc === src;
 
   if (busy && !path) {
     return (
@@ -82,13 +89,14 @@ function CompressThumbnail({ path, busy }: { path: string; busy: boolean }) {
     <img
       src={src}
       alt=""
-      onError={() => setFailed(true)}
+      onError={() => setFailedSrc(src)}
       className="h-10 w-10 shrink-0 rounded-lg object-cover bg-zinc-100 dark:bg-zinc-800"
     />
   );
 }
 
 export default function ToolsPage({ autoSave = false, onSendToWatermark, active = true }: Props) {
+  const toast = useToast();
   const [items, setItems] = useState<CompressItem[]>([]);
   const [format, setFormat] = useState<OutputFormat>("original");
   const [quality, setQuality] = useState(80);
@@ -180,10 +188,13 @@ export default function ToolsPage({ autoSave = false, onSendToWatermark, active 
 
       try {
         const outputDir = autoSave ? undefined : await getTempDir();
+        const usePngLevel =
+          format === "png" ||
+          (format === "original" && item.info?.format === "png");
         const result = await compressImage(item.path, {
           format,
           quality,
-          pngLevel: format === "png" ? pngLevel : undefined,
+          pngLevel: usePngLevel ? pngLevel : undefined,
           width: resizeW ? parseInt(resizeW) : undefined,
           height: resizeH ? parseInt(resizeH) : undefined,
           outputDir,
@@ -199,9 +210,10 @@ export default function ToolsPage({ autoSave = false, onSendToWatermark, active 
             i.id === id ? { ...i, status: "error", error: String(e) } : i
           )
         );
+        toast.error(`压缩失败: ${e}`);
       }
     },
-    [format, quality, pngLevel, resizeW, resizeH, autoSave]
+    [format, quality, pngLevel, resizeW, resizeH, autoSave, toast]
   );
 
   const handleCompressAll = useCallback(async () => {
@@ -217,6 +229,12 @@ export default function ToolsPage({ autoSave = false, onSendToWatermark, active 
     setItems((prev) => prev.filter((i) => i.id !== id));
   }, []);
 
+  const handleClearAll = useCallback(() => {
+    setItems((prev) =>
+      prev.filter((i) => i.status === "loading" || i.status === "compressing")
+    );
+  }, []);
+
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copyFailedId, setCopyFailedId] = useState<string | null>(null);
 
@@ -226,13 +244,34 @@ export default function ToolsPage({ autoSave = false, onSendToWatermark, active 
       await copyImageToClipboard(item.result.output_path);
       setCopiedId(item.id);
       setCopyFailedId(null);
+      toast.success("压缩图片已复制到剪贴板");
       setTimeout(() => setCopiedId(null), 2000);
     } catch (error) {
       console.error("copy compressed image failed", error);
       setCopyFailedId(item.id);
+      toast.error(`复制失败: ${error}`);
       setTimeout(() => setCopyFailedId(null), 2000);
     }
-  }, []);
+  }, [toast]);
+
+  const handleSaveAs = useCallback(
+    async (item: CompressItem) => {
+      if (!item.result) return;
+      const defaultName =
+        item.result.output_path.split("/").pop() ||
+        item.result.output_path.split("\\").pop() ||
+        `${item.name}_compressed.${item.result.format}`;
+      try {
+        const chosenPath = await save({ defaultPath: defaultName });
+        if (!chosenPath) return;
+        const saved = await copyFileToPath(item.result.output_path, chosenPath);
+        toast.success(`已保存到 ${saved}`);
+      } catch (e) {
+        toast.error(`保存失败: ${e}`);
+      }
+    },
+    [toast]
+  );
 
   const handleSendToWatermark = useCallback(
     (item: CompressItem) => {
@@ -245,8 +284,9 @@ export default function ToolsPage({ autoSave = false, onSendToWatermark, active 
   const readyCount = items.filter(
     (i) => i.status === "ready" || i.status === "error"
   ).length;
+  const hasPngInput = items.some((i) => i.info?.format === "png");
   const showLossy = format === "jpeg" || format === "webp" || format === "original";
-  const showPng = format === "png";
+  const showPng = format === "png" || (format === "original" && hasPngInput);
 
   return (
     <div className="flex h-full flex-col gap-4">
@@ -274,7 +314,7 @@ export default function ToolsPage({ autoSave = false, onSendToWatermark, active 
         {showLossy && (
           <div className="w-48">
             <label className="mb-1 flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
-              <span>质量</span>
+              <span>{format === "original" ? "质量 (JPEG/WebP)" : "质量"}</span>
               <span className="tabular-nums text-zinc-700 dark:text-zinc-300">
                 {quality}
               </span>
@@ -349,7 +389,7 @@ export default function ToolsPage({ autoSave = false, onSendToWatermark, active 
           </div>
         </div>
 
-        {/* Batch compress button */}
+        {/* Batch compress & clear buttons */}
         {readyCount > 0 && (
           <button
             onClick={handleCompressAll}
@@ -357,6 +397,15 @@ export default function ToolsPage({ autoSave = false, onSendToWatermark, active 
           >
             <Download className="h-4 w-4" />
             全部压缩 ({readyCount})
+          </button>
+        )}
+        {items.length > 0 && (
+          <button
+            onClick={handleClearAll}
+            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-red-500 transition hover:bg-red-50 dark:border-zinc-700 dark:hover:bg-red-900/20"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            清空列表
           </button>
         )}
       </div>
@@ -426,7 +475,8 @@ export default function ToolsPage({ autoSave = false, onSendToWatermark, active 
                             item.result.compressed_size
                           )}
                         </span>
-                        {item.result.width !== item.info?.width && (
+                        {(item.result.width !== item.info?.width ||
+                          item.result.height !== item.info?.height) && (
                           <span className="text-zinc-400">
                             → {item.result.width}×{item.result.height}
                           </span>
@@ -437,7 +487,7 @@ export default function ToolsPage({ autoSave = false, onSendToWatermark, active 
                 </div>
 
                 {/* Actions */}
-                <div className="flex shrink-0 items-center gap-0.5 opacity-70 group-hover:opacity-100 transition-opacity">
+                <div className="flex shrink-0 items-center gap-0.5 opacity-85 group-hover:opacity-100 transition-opacity">
                   {(item.status === "ready" || item.status === "error") && (
                     <button
                       onClick={() => handleCompress(item.id)}
@@ -451,6 +501,21 @@ export default function ToolsPage({ autoSave = false, onSendToWatermark, active 
 
                   {item.result && (
                     <>
+                      <button
+                        onClick={() => void handleCompress(item.id)}
+                        disabled={busy}
+                        title="按当前参数重新压缩"
+                        className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-600 transition disabled:opacity-40 dark:hover:bg-zinc-700"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        onClick={() => void handleSaveAs(item)}
+                        title="另存到本地"
+                        className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-600 transition dark:hover:bg-zinc-700"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                      </button>
                       <button
                         onClick={() => handleCopyToClipboard(item)}
                         title={copyFailedId === item.id ? "复制失败" : copiedId === item.id ? "已复制" : "复制到剪切板"}
@@ -494,7 +559,7 @@ export default function ToolsPage({ autoSave = false, onSendToWatermark, active 
         <div className="flex flex-1 flex-col items-center justify-center gap-2 text-zinc-400">
           <p className="text-sm">选择图片开始压缩</p>
           <p className="text-xs">
-            支持 JPEG、PNG、WebP、AVIF 格式 · 可批量处理
+            支持 JPEG、PNG、WebP 格式 · 可批量处理
           </p>
         </div>
       )}

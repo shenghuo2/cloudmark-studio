@@ -54,7 +54,7 @@ fn detect_format(path: &Path) -> &str {
         Some("jpg" | "jpeg") => "jpeg",
         Some("png") => "png",
         Some("webp") => "webp",
-        Some("avif") => "avif",
+        Some("avif") => "png",
         Some("bmp") => "png",
         Some("tiff" | "tif") => "png",
         _ => "png",
@@ -122,13 +122,24 @@ pub fn compress_image(
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
     let ext = format_extension(&out_format);
 
-    let out_dir = match output_dir {
-        Some(d) => PathBuf::from(d),
-        None => input.parent().unwrap_or(Path::new(".")).to_path_buf(),
+    let output_path = match output_dir {
+        Some(d) => {
+            let out_dir = PathBuf::from(d);
+            fs::create_dir_all(&out_dir)?;
+            let short_id: String = uuid::Uuid::new_v4()
+                .simple()
+                .to_string()
+                .chars()
+                .take(8)
+                .collect();
+            out_dir.join(format!("{}_{}_compressed.{}", stem, short_id, ext))
+        }
+        None => {
+            let out_dir = input.parent().unwrap_or(Path::new(".")).to_path_buf();
+            fs::create_dir_all(&out_dir)?;
+            out_dir.join(format!("{}_compressed.{}", stem, ext))
+        }
     };
-    fs::create_dir_all(&out_dir)?;
-
-    let output_path = out_dir.join(format!("{}_compressed.{}", stem, ext));
     fs::write(&output_path, &encoded)?;
 
     let compressed_size = encoded.len() as u64;

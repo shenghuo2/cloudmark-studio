@@ -14,8 +14,46 @@ pub struct OssConfig {
     pub custom_domain: Option<String>,
 }
 
+fn strip_url_scheme_and_slashes(value: &str) -> String {
+    let trimmed = value.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    without_scheme.trim_matches('/').to_string()
+}
+
+impl OssConfig {
+    pub fn normalized(mut self) -> Self {
+        self.access_key_id = self.access_key_id.trim().to_string();
+        self.access_key_secret = self.access_key_secret.trim().to_string();
+        self.endpoint = strip_url_scheme_and_slashes(&self.endpoint);
+        self.bucket = self.bucket.trim().to_string();
+        self.region = self.region.trim().to_string();
+
+        self.path_prefix = self
+            .path_prefix
+            .as_deref()
+            .map(|p| p.trim().trim_start_matches('/').to_string())
+            .filter(|p| !p.is_empty())
+            .map(|p| if p.ends_with('/') { p } else { format!("{}/", p) });
+
+        self.custom_domain = self
+            .custom_domain
+            .as_deref()
+            .map(strip_url_scheme_and_slashes)
+            .filter(|d| !d.is_empty());
+
+        self
+    }
+}
+
 fn default_rename_template() -> String {
     "{date}-{name}-watermarked-{n}".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +69,9 @@ pub struct WatermarkConfig {
     /// File name template for watermarked output, e.g. {date}-{name}-watermarked-{n}
     #[serde(default = "default_rename_template")]
     pub rename_template: String,
+    /// Whether to auto-delete the uploaded source image on OSS after watermarking succeeds
+    #[serde(default = "default_true")]
+    pub auto_delete_source: bool,
 }
 
 impl Default for WatermarkConfig {
@@ -41,6 +82,7 @@ impl Default for WatermarkConfig {
             quality: Some(90),
             rename_template_enabled: false,
             rename_template: default_rename_template(),
+            auto_delete_source: true,
         }
     }
 }
@@ -57,15 +99,34 @@ impl Default for CompressConfig {
     }
 }
 
+fn default_imm_project() -> String {
+    "watermark-add".to_string()
+}
+
+fn default_notify_topic() -> String {
+    "cloudmark-decode".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecodeConfig {
     /// Whether to auto-delete OSS file after decode completes
+    #[serde(default = "default_true")]
     pub auto_delete: bool,
+    /// IMM project name for querying decode tasks
+    #[serde(default = "default_imm_project")]
+    pub imm_project: String,
+    /// MNS notify topic for async decode tasks
+    #[serde(default = "default_notify_topic")]
+    pub notify_topic: String,
 }
 
 impl Default for DecodeConfig {
     fn default() -> Self {
-        Self { auto_delete: true }
+        Self {
+            auto_delete: true,
+            imm_project: default_imm_project(),
+            notify_topic: default_notify_topic(),
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
 import {
   Stamp,
   ScanSearch,
@@ -18,6 +18,7 @@ import { useConfig } from "./hooks/useConfig";
 import { useDarkMode } from "./hooks/useDarkMode";
 import { openExternalUrl } from "./lib/tauri";
 import type { OssObjectRef } from "./lib/tauri";
+import appIcon from "./assets/app-icon.svg";
 
 type Page =
   | "watermark"
@@ -85,6 +86,23 @@ function App() {
     setPage("decode");
   }, []);
 
+  const handleOpenSettings = useCallback(() => {
+    setPage("settings");
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+      const idx = Number(event.key) - 1;
+      if (Number.isInteger(idx) && idx >= 0 && idx < navItems.length) {
+        event.preventDefault();
+        setPage(navItems[idx].key);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   if (loading) {
     return (
       <div className="flex h-screen items-center justify-center bg-zinc-950">
@@ -100,6 +118,15 @@ function App() {
     config?.oss?.bucket &&
     config?.oss?.region
   );
+  const ossConfigKey = config?.oss
+    ? [
+        config.oss.endpoint,
+        config.oss.bucket,
+        config.oss.region,
+        config.oss.path_prefix ?? "",
+        config.oss.custom_domain ?? "",
+      ].join("|")
+    : "";
   const appVersion = `v${__APP_VERSION__}`;
 
   return (
@@ -109,9 +136,13 @@ function App() {
           data-tauri-drag-region
           className="flex h-12 items-center gap-2 border-b border-zinc-100 px-4 dark:border-zinc-800"
         >
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-primary-600 text-white">
-            <Stamp className="h-4 w-4" />
-          </div>
+          <img
+            src={appIcon}
+            alt="CloudMark Studio"
+            data-tauri-drag-region
+            className="h-7 w-7 shrink-0 rounded-lg shadow-xs"
+            style={{ imageRendering: "pixelated" }}
+          />
           <span
             data-tauri-drag-region
             className="text-sm font-bold text-zinc-800 dark:text-zinc-200"
@@ -121,10 +152,11 @@ function App() {
         </div>
 
         <nav className="flex-1 space-y-0.5 px-2 py-3">
-          {navItems.map((item) => (
+          {navItems.map((item, idx) => (
             <button
               key={item.key}
               onClick={() => setPage(item.key)}
+              title={`${item.label} (⌘${idx + 1} / Ctrl+${idx + 1})`}
               className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition ${
                 page === item.key
                   ? "bg-primary-50 text-primary-700 dark:bg-primary-900/30 dark:text-primary-400"
@@ -185,6 +217,7 @@ function App() {
               watermarkConfig={config?.watermark ?? null}
               externalFiles={watermarkFiles}
               externalOssObjects={watermarkOssObjects}
+              onOpenSettings={handleOpenSettings}
               active={page === "watermark"}
             />
           </div>
@@ -194,13 +227,16 @@ function App() {
               active={page === "decode"}
               autoDelete={config?.decode?.auto_delete ?? true}
               externalOssObjects={decodeOssObjects}
+              onOpenSettings={handleOpenSettings}
             />
           </div>
           <div className={page === "ossBrowser" ? "" : "hidden"}>
             <OssBrowserPage
               ossConfigured={ossConfigured}
+              ossConfigKey={ossConfigKey}
               onSendToWatermark={handleSendOssToWatermark}
               onSendToDecode={handleSendOssToDecode}
+              onOpenSettings={handleOpenSettings}
               active={page === "ossBrowser"}
             />
           </div>

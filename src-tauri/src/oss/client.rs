@@ -20,6 +20,7 @@ pub struct OssObjectSummary {
     pub size: u64,
     pub last_modified: Option<String>,
     pub url: String,
+    pub preview_url: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -46,9 +47,13 @@ pub struct OssClient {
 
 impl OssClient {
     pub fn new(config: OssConfig) -> Self {
+        Self::with_http(config, reqwest::Client::new())
+    }
+
+    pub fn with_http(config: OssConfig, http: reqwest::Client) -> Self {
         Self {
-            config,
-            http: reqwest::Client::new(),
+            config: config.normalized(),
+            http,
         }
     }
 
@@ -59,16 +64,40 @@ impl OssClient {
 
     /// Get the full URL for an object key.
     fn object_url(&self, object_key: &str) -> String {
-        format!("https://{}/{}", self.bucket_host(), object_key)
+        format!("https://{}/{}", self.bucket_host(), encode_object_key_path(object_key))
     }
 
     /// Get the public URL for an object (using custom domain if configured).
     pub fn public_url(&self, object_key: &str) -> String {
+        let encoded_key = encode_object_key_path(object_key);
         if let Some(domain) = &self.config.custom_domain {
-            format!("https://{}/{}", domain, object_key)
+            format!("https://{}/{}", domain, encoded_key)
         } else {
-            self.object_url(object_key)
+            format!("https://{}/{}", self.bucket_host(), encoded_key)
         }
+    }
+
+    /// Generate a short-lived presigned GET URL for in-app previewing of private buckets.
+    pub fn presigned_get_url(&self, object_key: &str, expires_secs: i64) -> String {
+        let expires = chrono::Utc::now().timestamp() + expires_secs;
+        let expires_str = expires.to_string();
+        let resource = self.canonicalized_resource(object_key);
+        let signature = sign::sign_v1(
+            &self.config.access_key_secret,
+            "GET",
+            "",
+            "",
+            &expires_str,
+            "",
+            &resource,
+        );
+        format!(
+            "{}?OSSAccessKeyId={}&Expires={}&Signature={}",
+            self.object_url(object_key),
+            urlencoding(&self.config.access_key_id),
+            expires,
+            urlencoding(&signature)
+        )
     }
 
     /// Build the canonicalized resource string.
@@ -286,6 +315,7 @@ impl OssClient {
                 Some(OssObjectSummary {
                     name: display_name_for_key(prefix, &key),
                     url: self.public_url(&key),
+                    preview_url: self.presigned_get_url(&key, 3600),
                     key,
                     size,
                     last_modified: extract_tag(&block, "LastModified"),
@@ -349,7 +379,7 @@ impl OssClient {
         let url = format!(
             "https://{}/{}?x-oss-process",
             self.bucket_host(),
-            source_key
+            encode_object_key_path(source_key)
         );
 
         let resp = self
@@ -410,7 +440,7 @@ impl OssClient {
         let url = format!(
             "https://{}/{}?x-oss-async-process",
             self.bucket_host(),
-            source_key
+            encode_object_key_path(source_key)
         );
 
         let resp = self
@@ -450,7 +480,11 @@ impl OssClient {
     pub async fn copy_object(&self, source_key: &str, dest_key: &str) -> Result<()> {
         let date = sign::http_date();
         let resource = self.canonicalized_resource(dest_key);
-        let copy_source = format!("/{}/{}", self.config.bucket, source_key);
+        let copy_source = format!(
+            "/{}/{}",
+            self.config.bucket,
+            encode_object_key_path(source_key)
+        );
 
         let oss_headers = format!("x-oss-copy-source:{}\n", copy_source);
         let signature = sign::sign_v1(
@@ -581,6 +615,24 @@ fn xml_unescape(value: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+}
+
+fn encode_object_key_path(object_key: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(object_key.len());
+    for &byte in object_key.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(byte as char);
+            }
+            b => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
 }
 
 fn urlencoding(s: &str) -> String {

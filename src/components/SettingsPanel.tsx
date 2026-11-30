@@ -7,9 +7,11 @@ import {
   Fieldset,
   Legend,
 } from "@headlessui/react";
-import { Save, Eye, EyeOff, CheckCircle2, Sun, Moon, Monitor } from "lucide-react";
+import { Save, Eye, EyeOff, Sun, Moon, Monitor, PlugZap, Loader2 } from "lucide-react";
+import { testOssConnection } from "../lib/tauri";
 import type { OssConfig, WatermarkConfig, CompressConfig, DecodeConfig } from "../lib/tauri";
 import type { ThemeMode } from "../hooks/useDarkMode";
+import { useToast } from "../lib/toastContext";
 
 interface Props {
   ossConfig: OssConfig | null;
@@ -25,8 +27,11 @@ interface Props {
 }
 
 const DEFAULT_RENAME_TEMPLATE = "{date}-{name}-watermarked-{n}";
+const DEFAULT_IMM_PROJECT = "watermark-add";
+const DEFAULT_NOTIFY_TOPIC = "cloudmark-decode";
 
 export default function SettingsPanel({ ossConfig, onSaveOss, watermarkConfig, onSaveWatermark, compressConfig, onSaveCompress, decodeConfig, onSaveDecode, themeMode, onSetTheme }: Props) {
+  const toast = useToast();
   const [oss, setOss] = useState<OssConfig>({
     access_key_id: "",
     access_key_secret: "",
@@ -43,10 +48,15 @@ export default function SettingsPanel({ ossConfig, onSaveOss, watermarkConfig, o
     quality: 90,
     rename_template_enabled: false,
     rename_template: DEFAULT_RENAME_TEMPLATE,
+    auto_delete_source: true,
   });
 
   const [comp, setComp] = useState<CompressConfig>({ auto_save: false });
-  const [dec, setDec] = useState<DecodeConfig>({ auto_delete: true });
+  const [dec, setDec] = useState<DecodeConfig>({
+    auto_delete: true,
+    imm_project: DEFAULT_IMM_PROJECT,
+    notify_topic: DEFAULT_NOTIFY_TOPIC,
+  });
 
   useEffect(() => {
     if (watermarkConfig) {
@@ -54,6 +64,7 @@ export default function SettingsPanel({ ossConfig, onSaveOss, watermarkConfig, o
         ...watermarkConfig,
         rename_template_enabled: watermarkConfig.rename_template_enabled ?? false,
         rename_template: watermarkConfig.rename_template || DEFAULT_RENAME_TEMPLATE,
+        auto_delete_source: watermarkConfig.auto_delete_source ?? true,
       });
     }
   }, [watermarkConfig]);
@@ -63,35 +74,58 @@ export default function SettingsPanel({ ossConfig, onSaveOss, watermarkConfig, o
   }, [compressConfig]);
 
   useEffect(() => {
-    if (decodeConfig) setDec(decodeConfig);
+    if (decodeConfig) {
+      setDec({
+        auto_delete: decodeConfig.auto_delete ?? true,
+        imm_project: decodeConfig.imm_project || DEFAULT_IMM_PROJECT,
+        notify_topic: decodeConfig.notify_topic || DEFAULT_NOTIFY_TOPIC,
+      });
+    }
   }, [decodeConfig]);
 
   const [showSecret, setShowSecret] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [message, setMessage] = useState<{
-    type: "success" | "error";
-    text: string;
-  } | null>(null);
+  const [savingSection, setSavingSection] = useState<
+    "oss" | "watermark" | "compress" | "decode" | null
+  >(null);
+  const [testingOss, setTestingOss] = useState(false);
 
   useEffect(() => {
     if (ossConfig) setOss(ossConfig);
   }, [ossConfig]);
 
-  async function handleSaveOss() {
-    setSaving(true);
-    setMessage(null);
+  const normalizedOssPayload = (): OssConfig => ({
+    ...oss,
+    access_key_id: oss.access_key_id.trim(),
+    access_key_secret: oss.access_key_secret.trim(),
+    endpoint: oss.endpoint.trim(),
+    bucket: oss.bucket.trim(),
+    region: oss.region.trim(),
+    path_prefix: oss.path_prefix?.trim() || null,
+    custom_domain: oss.custom_domain?.trim() || null,
+  });
+
+  async function handleTestOss() {
+    setTestingOss(true);
     try {
-      await onSaveOss({
-        ...oss,
-        path_prefix: oss.path_prefix || null,
-        custom_domain: oss.custom_domain || null,
-      });
-      setMessage({ type: "success", text: "OSS 配置已保存" });
-      setTimeout(() => setMessage(null), 3000);
+      const msg = await testOssConnection(normalizedOssPayload());
+      toast.success(msg);
     } catch (e) {
-      setMessage({ type: "error", text: String(e) });
+      toast.error(String(e));
     } finally {
-      setSaving(false);
+      setTestingOss(false);
+    }
+  }
+
+  async function handleSaveOss() {
+    setSavingSection("oss");
+    try {
+      const payload = normalizedOssPayload();
+      await onSaveOss(payload);
+      toast.success("OSS 配置已保存");
+    } catch (e) {
+      toast.error(`保存失败: ${e}`);
+    } finally {
+      setSavingSection(null);
     }
   }
 
@@ -99,19 +133,7 @@ export default function SettingsPanel({ ossConfig, onSaveOss, watermarkConfig, o
     "mt-1 block w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 shadow-sm transition focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 focus:outline-none dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-100";
 
   return (
-    <div className="flex h-full flex-col gap-4">
-      {message && (
-        <div
-          className={`flex items-center gap-2 rounded-lg px-4 py-2.5 text-sm font-medium ${
-            message.type === "success"
-              ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400"
-              : "bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-400"
-          }`}
-        >
-          {message.type === "success" && <CheckCircle2 className="h-4 w-4" />}
-          {message.text}
-        </div>
-      )}
+    <div className="flex flex-col gap-4 pb-8">
 
       <Fieldset className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-700/60 dark:bg-zinc-900">
         <Legend className="px-1 text-sm font-semibold text-zinc-900 dark:text-zinc-100">
@@ -241,14 +263,42 @@ export default function SettingsPanel({ ossConfig, onSaveOss, watermarkConfig, o
           </Field>
         </div>
 
-        <div className="mt-5 flex justify-end">
+        <div className="mt-5 flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={handleTestOss}
+            disabled={
+              testingOss ||
+              savingSection !== null ||
+              !oss.access_key_id.trim() ||
+              !oss.access_key_secret.trim() ||
+              !oss.endpoint.trim() ||
+              !oss.bucket.trim() ||
+              !oss.region.trim()
+            }
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-white px-4 py-2 text-sm font-medium text-zinc-700 shadow-xs transition hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+          >
+            {testingOss ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <PlugZap className="h-4 w-4" />
+            )}
+            {testingOss ? "测试中..." : "测试连接"}
+          </button>
           <button
             onClick={handleSaveOss}
-            disabled={saving || !oss.access_key_id || !oss.access_key_secret || !oss.endpoint || !oss.bucket || !oss.region}
+            disabled={
+              savingSection !== null ||
+              !oss.access_key_id.trim() ||
+              !oss.access_key_secret.trim() ||
+              !oss.endpoint.trim() ||
+              !oss.bucket.trim() ||
+              !oss.region.trim()
+            }
             className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Save className="h-4 w-4" />
-            {saving ? "保存中..." : "保存配置"}
+            {savingSection === "oss" ? "保存中..." : "保存配置"}
           </button>
         </div>
       </Fieldset>
@@ -338,31 +388,46 @@ export default function SettingsPanel({ ossConfig, onSaveOss, watermarkConfig, o
               支持变量：{`{date}`}, {`{time}`}, {`{datetime}`}, {`{name}`}, {`{n}`}, {`{id}`}. 扩展名会自动保留，示例：{`{date}-{name}-watermarked-{n}`}
             </Description>
           </Field>
+
+          <Field className="col-span-2">
+            <label className="flex cursor-pointer items-center gap-3">
+              <input
+                type="checkbox"
+                checked={wm.auto_delete_source}
+                onChange={(e) =>
+                  setWm((p) => ({ ...p, auto_delete_source: e.target.checked }))
+                }
+                className="h-4 w-4 rounded border-zinc-300 text-primary-600 focus:ring-primary-500 dark:border-zinc-600 dark:bg-zinc-800"
+              />
+              <div>
+                <span className="text-sm font-medium text-zinc-800 dark:text-zinc-200">加水印后自动删除 OSS 原图</span>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">开启后，本地上传的图片在生成盲水印后会自动删除 OSS 上的未加水印原图（从 OSS 文件页发送的对象不受影响）</p>
+              </div>
+            </label>
+          </Field>
         </div>
 
         <div className="mt-5 flex justify-end">
           <button
             onClick={async () => {
-              setSaving(true);
-              setMessage(null);
+              setSavingSection("watermark");
               try {
                 await onSaveWatermark({
                   ...wm,
                   rename_template: wm.rename_template.trim() || DEFAULT_RENAME_TEMPLATE,
                 });
-                setMessage({ type: "success", text: "水印设置已保存" });
-                setTimeout(() => setMessage(null), 3000);
+                toast.success("水印设置已保存");
               } catch (e) {
-                setMessage({ type: "error", text: String(e) });
+                toast.error(`保存失败: ${e}`);
               } finally {
-                setSaving(false);
+                setSavingSection(null);
               }
             }}
-            disabled={saving}
+            disabled={savingSection !== null}
             className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Save className="h-4 w-4" />
-            {saving ? "保存中..." : "保存水印设置"}
+            {savingSection === "watermark" ? "保存中..." : "保存水印设置"}
           </button>
         </div>
       </Fieldset>
@@ -390,23 +455,21 @@ export default function SettingsPanel({ ossConfig, onSaveOss, watermarkConfig, o
         <div className="mt-5 flex justify-end">
           <button
             onClick={async () => {
-              setSaving(true);
-              setMessage(null);
+              setSavingSection("compress");
               try {
                 await onSaveCompress(comp);
-                setMessage({ type: "success", text: "压缩设置已保存" });
-                setTimeout(() => setMessage(null), 3000);
+                toast.success("压缩设置已保存");
               } catch (e) {
-                setMessage({ type: "error", text: String(e) });
+                toast.error(`保存失败: ${e}`);
               } finally {
-                setSaving(false);
+                setSavingSection(null);
               }
             }}
-            disabled={saving}
+            disabled={savingSection !== null}
             className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Save className="h-4 w-4" />
-            {saving ? "保存中..." : "保存压缩设置"}
+            {savingSection === "compress" ? "保存中..." : "保存压缩设置"}
           </button>
         </div>
       </Fieldset>
@@ -446,7 +509,7 @@ export default function SettingsPanel({ ossConfig, onSaveOss, watermarkConfig, o
           水印解析设置
         </Legend>
 
-        <div className="mt-4 space-y-3">
+        <div className="mt-4 space-y-4">
           <label className="flex cursor-pointer items-center gap-3">
             <input
               type="checkbox"
@@ -459,28 +522,62 @@ export default function SettingsPanel({ ossConfig, onSaveOss, watermarkConfig, o
               <p className="text-xs text-zinc-500 dark:text-zinc-400">解析完成后自动删除上传到 OSS 的临时文件</p>
             </div>
           </label>
+
+          <div className="grid grid-cols-2 gap-4 pt-1">
+            <Field className="col-span-2 sm:col-span-1">
+              <Label className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                IMM 项目名称
+              </Label>
+              <Input
+                className={inputClass}
+                value={dec.imm_project}
+                onChange={(e) => setDec((p) => ({ ...p, imm_project: e.target.value }))}
+                placeholder={DEFAULT_IMM_PROJECT}
+              />
+              <Description className="mt-1 text-xs text-zinc-500">
+                查询盲水印异步任务使用的阿里云 IMM Project
+              </Description>
+            </Field>
+
+            <Field className="col-span-2 sm:col-span-1">
+              <Label className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                MNS 通知主题
+              </Label>
+              <Input
+                className={inputClass}
+                value={dec.notify_topic}
+                onChange={(e) => setDec((p) => ({ ...p, notify_topic: e.target.value }))}
+                placeholder={DEFAULT_NOTIFY_TOPIC}
+              />
+              <Description className="mt-1 text-xs text-zinc-500">
+                提交异步解码任务时的通知 Topic 名称
+              </Description>
+            </Field>
+          </div>
         </div>
 
         <div className="mt-5 flex justify-end">
           <button
             onClick={async () => {
-              setSaving(true);
-              setMessage(null);
+              setSavingSection("decode");
               try {
-                await onSaveDecode(dec);
-                setMessage({ type: "success", text: "解析设置已保存" });
-                setTimeout(() => setMessage(null), 3000);
+                await onSaveDecode({
+                  ...dec,
+                  imm_project: dec.imm_project.trim() || DEFAULT_IMM_PROJECT,
+                  notify_topic: dec.notify_topic.trim() || DEFAULT_NOTIFY_TOPIC,
+                });
+                toast.success("解析设置已保存");
               } catch (e) {
-                setMessage({ type: "error", text: String(e) });
+                toast.error(`保存失败: ${e}`);
               } finally {
-                setSaving(false);
+                setSavingSection(null);
               }
             }}
-            disabled={saving}
+            disabled={savingSection !== null}
             className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Save className="h-4 w-4" />
-            {saving ? "保存中..." : "保存解析设置"}
+            {savingSection === "decode" ? "保存中..." : "保存解析设置"}
           </button>
         </div>
       </Fieldset>

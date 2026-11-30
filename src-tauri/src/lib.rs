@@ -8,6 +8,7 @@ pub mod watermark;
 use commands::AppState;
 use config::AppConfig;
 use std::sync::Mutex;
+use std::time::Duration;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -15,16 +16,24 @@ pub fn run() {
     let app_config = AppConfig::load().unwrap_or_default();
     eprintln!("[CloudMark] Config loaded");
 
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             config: Mutex::new(app_config),
+            http,
             #[cfg(target_os = "linux")]
             clipboard: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_config,
             commands::save_oss_config,
+            commands::test_oss_connection,
             commands::save_watermark_config,
             commands::save_compress_config,
             commands::save_decode_config,
@@ -42,6 +51,8 @@ pub fn run() {
             commands::get_decode_result,
             commands::download_url_to_temp,
             commands::save_pasted_image_to_temp,
+            commands::cleanup_temp_file,
+            commands::copy_file_to_path,
             commands::get_temp_dir,
             commands::get_image_info,
             commands::compress_image,

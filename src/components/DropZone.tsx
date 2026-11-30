@@ -46,13 +46,19 @@ export default function DropZone({
   const [showUrl, setShowUrl] = useState(false);
   const [clipboardNotice, setClipboardNotice] = useState<string | null>(null);
   const callbackRef = useRef(onFilesSelected);
-  callbackRef.current = onFilesSelected;
   const processedRef = useRef(0);
   const lastPasteRef = useRef(0);
   const pasteFallbackTimerRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const activeRef = useRef(active);
-  activeRef.current = active;
+
+  useEffect(() => {
+    callbackRef.current = onFilesSelected;
+  }, [onFilesSelected]);
+
+  useEffect(() => {
+    activeRef.current = active;
+  }, [active]);
 
   const showNotice = useCallback((msg: string) => {
     setClipboardNotice(msg);

@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "CloudMark Studio",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "identifier": "com.shenghuo2.cloudmark-studio",
   "build": {
     "frontendDist": "../dist",
