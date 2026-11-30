@@ -225,47 +225,210 @@ pub fn save_decode_config(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn copy_image_to_clipboard(
-    state: State<'_, AppState>,
-    image_source: String,
-) -> Result<(), String> {
-    let bytes = load_image_bytes(&image_source).await?;
-    let decoded = image::load_from_memory(&bytes)
-        .map_err(|e| format!("解析图片失败: {}", e))?
-        .to_rgba8();
-    let (width, height) = decoded.dimensions();
-    let image = arboard::ImageData {
-        width: width as usize,
-        height: height as usize,
-        bytes: Cow::Owned(decoded.into_raw()),
-    };
+fn is_supported_image_path(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    matches!(
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "bmp" | "tiff" | "tif" | "avif")
+    )
+}
 
+enum ClipboardImagePayload {
+    FilePaths(Vec<PathBuf>),
+    Rgba {
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+    },
+    Empty,
+}
+
+fn read_clipboard_payload(
+    clipboard: &mut arboard::Clipboard,
+) -> Result<ClipboardImagePayload, String> {
+    if let Ok(paths) = clipboard.get().file_list() {
+        let valid: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|path| is_supported_image_path(path))
+            .collect();
+        if !valid.is_empty() {
+            return Ok(ClipboardImagePayload::FilePaths(valid));
+        }
+    }
+
+    match clipboard.get_image() {
+        Ok(img) => Ok(ClipboardImagePayload::Rgba {
+            width: img.width as u32,
+            height: img.height as u32,
+            bytes: img.bytes.into_owned(),
+        }),
+        Err(arboard::Error::ContentNotAvailable) => Ok(ClipboardImagePayload::Empty),
+        Err(e) => Err(format!("读取系统剪贴板图片失败: {}", e)),
+    }
+}
+
+async fn run_with_clipboard<T, F>(
+    app: &tauri::AppHandle,
+    state: &State<'_, AppState>,
+    op: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut arboard::Clipboard) -> Result<T, String> + Send + 'static,
+{
     #[cfg(target_os = "linux")]
     {
+        let _ = app;
         let mut clipboard_guard = state.clipboard.lock().map_err(|e| e.to_string())?;
         if clipboard_guard.is_none() {
             *clipboard_guard = Some(
                 arboard::Clipboard::new().map_err(|e| format!("打开系统剪贴板失败: {}", e))?,
             );
         }
-
-        return clipboard_guard
+        let clipboard = clipboard_guard
             .as_mut()
-            .ok_or_else(|| "剪贴板不可用".to_string())?
-            .set_image(image)
-            .map_err(|e| format!("写入系统剪贴板失败: {}", e));
+            .ok_or_else(|| "剪贴板不可用".to_string())?;
+        op(clipboard)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
         let _ = state;
-        let mut clipboard =
-            arboard::Clipboard::new().map_err(|e| format!("打开系统剪贴板失败: {}", e))?;
-        return clipboard
-            .set_image(image)
-            .map_err(|e| format!("写入系统剪贴板失败: {}", e));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let result = arboard::Clipboard::new()
+                .map_err(|e| format!("打开系统剪贴板失败: {}", e))
+                .and_then(|mut clipboard| op(&mut clipboard));
+            let _ = tx.send(result);
+        })
+        .map_err(|e| format!("调度主线程剪贴板任务失败: {}", e))?;
+
+        rx.await
+            .map_err(|_| "剪贴板主线程任务意外中断".to_string())?
     }
+
+    #[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
+    {
+        let _ = (app, state);
+        tokio::task::spawn_blocking(move || {
+            let mut clipboard =
+                arboard::Clipboard::new().map_err(|e| format!("打开系统剪贴板失败: {}", e))?;
+            op(&mut clipboard)
+        })
+        .await
+        .map_err(|e| format!("剪贴板任务执行失败: {}", e))?
+    }
+}
+
+#[tauri::command]
+pub async fn copy_image_to_clipboard(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    image_source: String,
+) -> Result<(), String> {
+    let bytes = load_image_bytes(&image_source).await?;
+    let image = tokio::task::spawn_blocking(move || {
+        let decoded = image::load_from_memory(&bytes)
+            .map_err(|e| format!("解析图片失败: {}", e))?
+            .to_rgba8();
+        let (width, height) = decoded.dimensions();
+        Ok::<_, String>(arboard::ImageData {
+            width: width as usize,
+            height: height as usize,
+            bytes: Cow::Owned(decoded.into_raw()),
+        })
+    })
+    .await
+    .map_err(|e| format!("处理图片失败: {}", e))??;
+
+    run_with_clipboard(&app, &state, move |clipboard| {
+        clipboard
+            .set_image(image)
+            .map_err(|e| format!("写入系统剪贴板失败: {}", e))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn copy_text_to_clipboard(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<(), String> {
+    run_with_clipboard(&app, &state, move |clipboard| {
+        clipboard
+            .set_text(text)
+            .map_err(|e| format!("写入系统剪贴板失败: {}", e))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn read_clipboard_images_to_temp(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    match run_with_clipboard(&app, &state, read_clipboard_payload).await? {
+        ClipboardImagePayload::Empty => Ok(Vec::new()),
+        ClipboardImagePayload::FilePaths(paths) => Ok(paths
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect()),
+        ClipboardImagePayload::Rgba {
+            width,
+            height,
+            bytes,
+        } => {
+            let dest_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+                let rgba = image::RgbaImage::from_raw(width, height, bytes)
+                    .ok_or_else(|| "剪贴板图片数据尺寸无效".to_string())?;
+                let mut png_bytes = Vec::new();
+                let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+                rgba.write_with_encoder(encoder)
+                    .map_err(|e| format!("编码剪贴板图片失败: {}", e))?;
+
+                let temp_dir = std::env::temp_dir().join("cloudmark-paste");
+                std::fs::create_dir_all(&temp_dir)
+                    .map_err(|e| format!("创建临时目录失败: {}", e))?;
+                let dest = temp_dir.join(format!("pasted-{}.png", uuid::Uuid::new_v4()));
+                std::fs::write(&dest, png_bytes)
+                    .map_err(|e| format!("写入临时文件失败: {}", e))?;
+                Ok(dest)
+            })
+            .await
+            .map_err(|e| format!("处理剪贴板图片失败: {}", e))??;
+
+            Ok(vec![dest_path.to_string_lossy().to_string()])
+        }
+    }
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("仅支持打开 http/https 链接".to_string());
+    }
+
+    #[cfg(target_os = "macos")]
+    let spawn_result = std::process::Command::new("open").arg(trimmed).spawn();
+
+    #[cfg(target_os = "linux")]
+    let spawn_result = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+
+    #[cfg(target_os = "windows")]
+    let spawn_result = std::process::Command::new("cmd")
+        .args(["/C", "start", "", trimmed])
+        .spawn();
+
+    spawn_result
+        .map(|_| ())
+        .map_err(|e| format!("打开外部链接失败: {}", e))
 }
 
 // ── OSS commands ─────────────────────────────────────────────────────

@@ -8,7 +8,7 @@ import {
   Stamp,
   ScanSearch,
 } from "lucide-react";
-import { copyImageToClipboard } from "../lib/tauri";
+import { copyImageToClipboard, copyTextToClipboard } from "../lib/tauri";
 
 export interface HistoryRecord {
   id: string;
@@ -146,9 +146,13 @@ function HistoryItem({
   const [copyImgFailed, setCopyImgFailed] = useState(false);
 
   async function handleCopyUrl() {
-    await navigator.clipboard.writeText(record.url);
-    setCopiedUrl(true);
-    setTimeout(() => setCopiedUrl(false), 2000);
+    try {
+      await copyTextToClipboard(record.url);
+      setCopiedUrl(true);
+      setTimeout(() => setCopiedUrl(false), 2000);
+    } catch (error) {
+      console.error("copy url failed", error);
+    }
   }
 
   async function handleCopyImage() {

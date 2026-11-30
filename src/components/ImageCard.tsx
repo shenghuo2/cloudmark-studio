@@ -13,7 +13,7 @@ import {
   ImageOff,
 } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { copyImageToClipboard } from "../lib/tauri";
+import { copyImageToClipboard, copyTextToClipboard } from "../lib/tauri";
 
 export type ImageStatus =
   | "pending"
@@ -173,10 +173,13 @@ export default function ImageCard({
   const [editName, setEditName] = useLocalState(image.name);
 
   async function handleCopyUrl() {
-    if (image.watermarkedUrl) {
-      await navigator.clipboard.writeText(image.watermarkedUrl);
+    if (!image.watermarkedUrl) return;
+    try {
+      await copyTextToClipboard(image.watermarkedUrl);
       setCopiedUrl(true);
       setTimeout(() => setCopiedUrl(false), 2000);
+    } catch (error) {
+      console.error("copy url failed", error);
     }
   }
 

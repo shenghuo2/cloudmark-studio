@@ -58,8 +58,10 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Add macOS universal Rust targets
+        if: matrix.platform == 'macos-latest'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -118,7 +120,13 @@ jobs:
           releaseBody: |
             Automated desktop release for ${{ needs.validate-tag.outputs.tag }}.
 
-            Assets in this release include Linux ELF / bundle artifacts, Windows EXE installers, and macOS DMG bundles.
+            Assets in this release include Linux ELF / bundle artifacts, Windows EXE installers, and macOS Universal DMG bundles (`macOS 11+`, Apple Silicon & Intel).
+
+            ### macOS 首次打开提示（未公证版本）
+            将 `CloudMark Studio.app` 拖入「应用程序」后，如提示“已损坏”或“无法验证开发者”，在终端执行以下命令解除隔离属性即可：
+            ```bash
+            xattr -cr "/Applications/CloudMark Studio.app"
+            ```
           releaseCommitish: ${{ github.sha }}
           releaseDraft: false
           prerelease: false

@@ -116,6 +116,26 @@ export async function copyImageToClipboard(imageSource: string): Promise<void> {
   return invoke("copy_image_to_clipboard", { imageSource });
 }
 
+export async function copyTextToClipboard(text: string): Promise<void> {
+  try {
+    await invoke("copy_text_to_clipboard", { text });
+  } catch (err) {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    throw err;
+  }
+}
+
+export async function readClipboardImagesToTemp(): Promise<string[]> {
+  return invoke("read_clipboard_images_to_temp");
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  return invoke("open_external_url", { url });
+}
+
 // ── OSS API ──────────────────────────────────────────────────────────
 
 export async function uploadToOss(

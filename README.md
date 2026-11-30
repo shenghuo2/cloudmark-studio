@@ -185,6 +185,17 @@ cd src-tauri && cargo check
 - **外观** — 主题模式（浅色 / 深色 / 跟随系统）
 - **重命名模板** — 水印输出文件的命名规则
 
+## 安装说明（macOS）
+
+- GitHub Releases 提供通用架构安装包（`*_universal.dmg`，同时支持 Apple Silicon 与 Intel，要求 macOS 11.0+）。
+- 当前版本使用 ad-hoc 签名（未经过 Apple 公证）。将 `CloudMark Studio.app` 拖入「应用程序」后，首次打开如遇到系统提示“已损坏”或“无法验证开发者”，在终端运行：
+
+```bash
+xattr -cr "/Applications/CloudMark Studio.app"
+```
+
+- macOS 配置文件路径：`~/Library/Application Support/cloudmark-studio/config.json`（Linux 为 `~/.config/cloudmark-studio/config.json`）。
+
 ## License
 
 [AGPL-3.0](LICENSE)

@@ -16,6 +16,7 @@ import HistoryPage from "./components/HistoryPage";
 import OssBrowserPage from "./components/OssBrowserPage";
 import { useConfig } from "./hooks/useConfig";
 import { useDarkMode } from "./hooks/useDarkMode";
+import { openExternalUrl } from "./lib/tauri";
 import type { OssObjectRef } from "./lib/tauri";
 
 type Page =
@@ -137,14 +138,14 @@ function App() {
         </nav>
         <div className="px-4 pb-2 pt-1">
           <div className="flex justify-center">
-            <a
-              href={GITHUB_URL}
-              target="_blank"
-              rel="noreferrer"
+            <button
+              type="button"
+              onClick={() => void openExternalUrl(GITHUB_URL)}
+              title="在浏览器中打开 GitHub 仓库"
               className="text-center text-xs font-medium text-zinc-500 transition hover:text-primary-600 dark:text-zinc-400 dark:hover:text-primary-400"
             >
               {appVersion}
-            </a>
+            </button>
           </div>
         </div>
 

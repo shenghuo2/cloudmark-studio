@@ -8,7 +8,9 @@ import {
   FolderOpen,
   ImageOff,
   Loader2,
+  Minus,
   Pencil,
+  Plus,
   RefreshCw,
   ScanSearch,
   Search,
@@ -17,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  copyTextToClipboard,
   deleteFromOss,
   listOssObjects,
   renameOssObject,
@@ -137,6 +140,9 @@ export default function OssBrowserPage({
   const [copyFailedKey, setCopyFailedKey] = useState<string | null>(null);
   const [previewItem, setPreviewItem] = useState<OssObjectEntry | null>(null);
   const [previewScale, setPreviewScale] = useState(1);
+  const [renameTarget, setRenameTarget] = useState<OssObjectEntry | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState<OssObjectEntry | null>(null);
   const loadedRef = useRef(false);
 
   const currentPrefix = data?.prefix ?? "";
@@ -179,24 +185,31 @@ export default function OssBrowserPage({
   }, [active, loadPrefix, ossConfigured]);
 
   useEffect(() => {
-    if (!previewItem) return;
+    if (!previewItem && !renameTarget && !deleteTarget) return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key !== "Escape" || busyKey !== null) return;
+      if (renameTarget) {
+        setRenameTarget(null);
+      } else if (deleteTarget) {
+        setDeleteTarget(null);
+      } else if (previewItem) {
         setPreviewItem(null);
         setPreviewScale(1);
       }
     };
 
     const originalOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    if (previewItem) {
+      document.body.style.overflow = "hidden";
+    }
     window.addEventListener("keydown", handleKeyDown);
 
     return () => {
       document.body.style.overflow = originalOverflow;
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [previewItem]);
+  }, [busyKey, deleteTarget, previewItem, renameTarget]);
 
   const breadcrumbs = useMemo(() => {
     const trimmed = currentPrefix.replace(/\/$/, "");
@@ -235,7 +248,7 @@ export default function OssBrowserPage({
 
   const handleCopyUrl = useCallback(async (item: OssObjectEntry) => {
     try {
-      await navigator.clipboard.writeText(item.url);
+      await copyTextToClipboard(item.url);
       setCopiedKey(item.key);
       setCopyFailedKey(null);
       setTimeout(() => setCopiedKey(null), 2000);
@@ -256,20 +269,32 @@ export default function OssBrowserPage({
     setPreviewScale(1);
   }, []);
 
-  const handleRename = useCallback(
-    async (item: OssObjectEntry) => {
-      const nextName = window.prompt("新的文件名", item.name)?.trim();
-      if (!nextName || nextName === item.name) return;
+  const handleRename = useCallback((item: OssObjectEntry) => {
+    setRenameTarget(item);
+    setRenameValue(item.name);
+  }, []);
 
-      setBusyKey(item.key);
+  const handleConfirmRename = useCallback(
+    async (e?: React.FormEvent) => {
+      e?.preventDefault();
+      if (!renameTarget) return;
+      const nextName = renameValue.trim();
+      if (!nextName || nextName === renameTarget.name) {
+        setRenameTarget(null);
+        return;
+      }
+
+      const target = renameTarget;
+      setBusyKey(target.key);
+      setError(null);
       try {
-        const result = await renameOssObject(item.key, nextName);
+        const result = await renameOssObject(target.key, nextName);
         setData((prev) =>
           prev
             ? {
                 ...prev,
                 objects: prev.objects.map((obj) =>
-                  obj.key === item.key
+                  obj.key === target.key
                     ? {
                         ...obj,
                         key: result.new_key,
@@ -281,39 +306,53 @@ export default function OssBrowserPage({
               }
             : prev
         );
-      } catch (e) {
-        window.alert(`重命名失败: ${e}`);
+        setPreviewItem((prev) =>
+          prev?.key === target.key
+            ? { ...prev, key: result.new_key, name: nextName, url: result.url }
+            : prev
+        );
+        setRenameTarget(null);
+      } catch (err) {
+        setError(`重命名失败: ${err}`);
+        setRenameTarget(null);
       } finally {
         setBusyKey(null);
       }
     },
-    []
+    [renameTarget, renameValue]
   );
 
-  const handleDelete = useCallback(async (item: OssObjectEntry) => {
-    if (!window.confirm(`确认删除 OSS 文件 “${item.name}” 吗？`)) return;
+  const handleDelete = useCallback((item: OssObjectEntry) => {
+    setDeleteTarget(item);
+  }, []);
 
-    setBusyKey(item.key);
+  const handleConfirmDelete = useCallback(async () => {
+    if (!deleteTarget) return;
+    const target = deleteTarget;
+    setBusyKey(target.key);
+    setError(null);
     try {
-      await deleteFromOss(item.key);
+      await deleteFromOss(target.key);
       setData((prev) =>
         prev
           ? {
               ...prev,
-              objects: prev.objects.filter((obj) => obj.key !== item.key),
+              objects: prev.objects.filter((obj) => obj.key !== target.key),
             }
           : prev
       );
-      if (previewItem?.key === item.key) {
+      if (previewItem?.key === target.key) {
         setPreviewItem(null);
         setPreviewScale(1);
       }
-    } catch (e) {
-      window.alert(`删除失败: ${e}`);
+      setDeleteTarget(null);
+    } catch (err) {
+      setError(`删除失败: ${err}`);
+      setDeleteTarget(null);
     } finally {
       setBusyKey(null);
     }
-  }, [previewItem?.key]);
+  }, [deleteTarget, previewItem?.key]);
 
   const toRef = useCallback(
     (item: OssObjectEntry): OssObjectRef => ({
@@ -539,26 +578,53 @@ export default function OssBrowserPage({
               <div className="min-w-0">
                 <p className="truncate text-sm font-medium">{previewItem.name}</p>
                 <p className="mt-0.5 text-xs text-zinc-400">
-                  滚轮缩放 · Esc 关闭 · {Math.round(previewScale * 100)}%
+                  滚轮 / 触控板缩放 · Esc 关闭 · {Math.round(previewScale * 100)}%
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={handleClosePreview}
-                className="rounded-lg p-2 text-zinc-400 transition hover:bg-white/10 hover:text-white"
-                title="关闭预览"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setPreviewScale((prev) => clampScale(prev - 0.25))}
+                  className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/10 hover:text-white"
+                  title="缩小"
+                >
+                  <Minus className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewScale(1)}
+                  className="rounded-lg px-2 py-1 text-xs font-medium text-zinc-300 transition hover:bg-white/10 hover:text-white"
+                  title="重置缩放"
+                >
+                  {Math.round(previewScale * 100)}%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewScale((prev) => clampScale(prev + 0.25))}
+                  className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/10 hover:text-white"
+                  title="放大"
+                >
+                  <Plus className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleClosePreview}
+                  className="ml-1 rounded-lg p-2 text-zinc-400 transition hover:bg-white/10 hover:text-white"
+                  title="关闭预览"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
 
             <div
               className="min-h-0 flex-1 overflow-auto bg-[radial-gradient(circle_at_top,_rgba(255,255,255,0.08),_transparent_55%)]"
               onWheel={(event) => {
                 event.preventDefault();
-                setPreviewScale((prev) =>
-                  clampScale(prev + (event.deltaY < 0 ? 0.2 : -0.2))
-                );
+                const delta = Math.max(-0.25, Math.min(0.25, -event.deltaY * 0.002));
+                if (delta !== 0) {
+                  setPreviewScale((prev) => clampScale(prev + delta));
+                }
               }}
             >
               <div className="flex min-h-full min-w-full items-center justify-center p-6">
@@ -573,6 +639,93 @@ export default function OssBrowserPage({
                   className="max-h-[78vh] max-w-full select-none rounded-xl object-contain shadow-2xl"
                 />
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {renameTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+          onClick={() => {
+            if (busyKey === null) setRenameTarget(null);
+          }}
+        >
+          <form
+            onSubmit={(e) => void handleConfirmRename(e)}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-5 shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
+          >
+            <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+              重命名 OSS 文件
+            </h2>
+            <p className="mt-1 truncate text-xs text-zinc-500 dark:text-zinc-400">
+              原文件：{renameTarget.name}
+            </p>
+            <input
+              type="text"
+              value={renameValue}
+              onChange={(e) => setRenameValue(e.target.value)}
+              disabled={busyKey !== null}
+              autoFocus
+              className="mt-3 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 focus:outline-none dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-100"
+            />
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRenameTarget(null)}
+                disabled={busyKey !== null}
+                className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-50 disabled:opacity-40 dark:border-zinc-600 dark:text-zinc-300 dark:hover:bg-zinc-800"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={busyKey !== null || !renameValue.trim()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-primary-700 disabled:opacity-40"
+              >
+                {busyKey !== null && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                确认重命名
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+          onClick={() => {
+            if (busyKey === null) setDeleteTarget(null);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-5 shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
+          >
+            <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+              确认删除 OSS 文件
+            </h2>
+            <p className="mt-2 break-all text-xs text-zinc-600 dark:text-zinc-300">
+              确认删除 OSS 文件 “{deleteTarget.name}” 吗？此操作不可撤销。
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                disabled={busyKey !== null}
+                className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-50 disabled:opacity-40 dark:border-zinc-600 dark:text-zinc-300 dark:hover:bg-zinc-800"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmDelete()}
+                disabled={busyKey !== null}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-red-700 disabled:opacity-40"
+              >
+                {busyKey !== null && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                确认删除
+              </button>
             </div>
           </div>
         </div>
